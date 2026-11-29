@@ -116,19 +116,40 @@ class HrStatsController extends Controller
 
         $scopeHash = ScopeCacheKey::hash($accessibleIds);
 
-        $units = app(CacheInvalidationServiceInterface::class)->remember('hr_stats', $scopeHash, function () use ($accessibleIds) {
-            return Unit::whereIn('id', $accessibleIds)
-                ->whereDoesntHave('person')
-                ->get();
-        }, 10, ['segment' => 'vacancies']);
+        // Issue #1888: hydrate only the three columns the response needs, cap the
+        // rows in SQL, and keep `meta.total` as the full count of empty units so
+        // its meaning does not change. The Livewire twin does the same at a
+        // widget-sized cap (10); this is a data endpoint, so the repo-wide API
+        // ceiling of 100 (PerPage) applies instead. `units.name` is not unique,
+        // hence the `id` tie-breaker for a deterministic cap boundary.
+        /** @var array{total: int, units: array<int, array{id: int, name: string, parent_id: int|null}>} $cached */
+        $cached = app(CacheInvalidationServiceInterface::class)->remember('hr_stats', $scopeHash, function () use ($accessibleIds) {
+            $base = Unit::query()
+                ->whereIn('id', $accessibleIds)
+                ->whereDoesntHave('person');
+
+            $total = (clone $base)->count();
+
+            $units = $base
+                ->select(['id', 'name', 'parent_id'])
+                ->orderBy('name')
+                ->orderBy('id')
+                ->limit(100)
+                ->get()
+                ->map(fn (Unit $unit): array => [
+                    'id' => $unit->id,
+                    'name' => $unit->name,
+                    'parent_id' => $unit->parent_id,
+                ])
+                ->values()
+                ->all();
+
+            return ['total' => $total, 'units' => $units];
+        }, 10, ['segment' => 'vacancies_v2']);
 
         return response()->json([
-            'data' => $units->map(fn ($u) => [
-                'id' => $u->id,
-                'name' => $u->name,
-                'parent_id' => $u->parent_id,
-            ]),
-            'meta' => ['total' => $units->count()],
+            'data' => $cached['units'],
+            'meta' => ['total' => $cached['total']],
         ]);
     }
 
@@ -169,14 +190,15 @@ class HrStatsController extends Controller
 
         $p = 'persons.';
         if ($request->filled('search')) {
-            $s = self::normalizeForQuery((string) $validated['search']);
-            $query->where(function ($q) use ($s, $p) {
-                $q->where($p.'n_code', 'LIKE', "%{$s}%")
-                    ->orWhere($p.'f_name', 'LIKE', "%{$s}%")
-                    ->orWhere($p.'l_name', 'LIKE', "%{$s}%")
-                    // Issue #1009: `||` (NOT `concat()`) so the
-                    // `persons_fullname_trgm_idx` expression index applies.
-                    ->orWhereRaw("({$p}f_name || ' ' || {$p}l_name) LIKE ?", ["%{$s}%"]);
+            // #1963: folded columns, exactly like PersonsExportController and
+            // PersonController::index(). The generated columns are maintained
+            // by PostgreSQL on every write path (#815, #940).
+            $term = self::foldedTerm((string) $validated['search']);
+
+            $query->where(function ($q) use ($term, $p) {
+                $q->where($p.'n_code', 'LIKE', "%{$term}%")
+                    ->orWhere($p.'full_name_folded', 'LIKE', "%{$term}%")
+                    ->orWhere($p.'full_name_rev_folded', 'LIKE', "%{$term}%");
             });
         }
         foreach (['unit_id' => 'u_id', 'semat_id' => 's_id', 'tahsil_id' => 't_id', 'estekhdam_id' => 'e_id', 'radif_id' => 'r_id', 'status' => 'status'] as $param => $col) {

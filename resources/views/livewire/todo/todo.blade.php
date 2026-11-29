@@ -40,9 +40,11 @@ return new class extends Component
 
     public $end_time_picker;
 
-    private ?string $calendarStart = null;
+    #[Locked]
+    public ?string $calendarStart = null;
 
-    private ?string $calendarEnd = null;
+    #[Locked]
+    public ?string $calendarEnd = null;
 
     public function mount(): void
     {
@@ -162,7 +164,15 @@ return new class extends Component
 
             // Apply date range filter when available
             if ($this->calendarStart) {
-                $todoQuery->where('start_at', '>=', $this->calendarStart);
+                $windowStart = $this->calendarStart;
+                // Issue #1871: a todo is visible in every window its range
+                // overlaps, not only the window it starts in. A todo with no
+                // end is a point event and stays in its start window only —
+                // without that arm it would leak into every later month.
+                $todoQuery->where(function ($q) use ($windowStart) {
+                    $q->where(fn ($point) => $point->whereNull('end_at')->where('start_at', '>=', $windowStart))
+                        ->orWhere('end_at', '>=', $windowStart);
+                });
                 $ticketQuery->where('created_at', '>=', $this->calendarStart);
             }
             if ($this->calendarEnd) {
@@ -322,7 +332,7 @@ return new class extends Component
         app(CacheInvalidationServiceInterface::class)->increment('calendar');
 
         $this->dispatch('swal', ['title' => 'تاریخ وظیفه به‌روزرسانی شد', 'icon' => 'success']);
-        $this->mount();
+        $this->dispatch('calendar-updated', events: $this->getEvents());
     }
 
     public function editEvent($id): void

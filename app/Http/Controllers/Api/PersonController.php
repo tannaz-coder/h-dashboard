@@ -8,6 +8,7 @@ use App\Models\Hardware;
 use App\Models\Person;
 use App\Models\User;
 use App\Rules\PerPage;
+use App\Services\PersonService;
 use App\Support\PersonRules;
 use App\Traits\PersianNormalizer;
 use Illuminate\Http\JsonResponse;
@@ -16,9 +17,32 @@ class PersonController extends Controller
 {
     use PersianNormalizer;
 
+    /**
+     * Issue #1880: explicit allowlist for every Person payload this controller
+     * returns (index/show/update). The four `*_folded` search columns are
+     * generated (`2026_11_14_000001_...`) and internal to query-time folding —
+     * never part of the API contract. Same convention as
+     * HrStatsController::personColumns() (#1802) and
+     * TicketCommentController::REPLY_AUTHOR_PERSON_COLUMNS (#1689), which chose
+     * a select allowlist over a model `$hidden` for exactly these columns.
+     *
+     * FK columns are MANDATORY here: a select without them silently nulls the
+     * eager-loaded relations (#1689). A new legitimate persons column must be
+     * added here — `PersonApiTest::test_person_column_allowlist_matches_...`
+     * fails until it is.
+     *
+     * @var list<string>
+     */
+    public const PERSON_COLUMNS = [
+        'id', 'n_code', 'f_name', 'l_name',
+        't_id', 'e_id', 's_id', 'r_id', 'u_id',
+        'phone', 'birth_date', 'hire_date', 'status',
+        'created_at', 'updated_at',
+    ];
+
     public function index(UnitScopedRequest $request): JsonResponse
     {
-        // Issue #1777: `search[]=x` used to blow up inside normalizeForQuery()
+        // Issue #1777: `search[]=x` used to blow up inside foldedTerm()
         // and `sort_dir[]=x` inside strtolower() (TypeError), while `unit_id=abc`
         // and `semat_id=abc` raised 22P02 — all 500s. `sort_by` stays unvalidated
         // on purpose: an unknown value already falls back to `n_code` and never
@@ -32,18 +56,25 @@ class PersonController extends Controller
 
         $accessibleIds = $request->accessibleIds();
 
-        $query = Person::whereIn('u_id', $accessibleIds)
+        $query = Person::query()
+            ->select(self::PERSON_COLUMNS)
+            ->whereIn('u_id', $accessibleIds)
             ->with(['unit:id,name', 'semat:id,name', 'tahsil:id,name', 'estekhdam:id,name', 'radif:id,name']);
 
         if ($request->filled('search')) {
-            $s = self::normalizeForQuery((string) $validated['search']);
-            $query->where(function ($q) use ($s) {
-                $q->where('n_code', 'LIKE', "%{$s}%")
-                    ->orWhere('f_name', 'LIKE', "%{$s}%")
-                    ->orWhere('l_name', 'LIKE', "%{$s}%")
-                    // Issue #1009: the `||` operator (NOT `concat()`) so the
-                    // `persons_fullname_trgm_idx` expression index applies.
-                    ->orWhereRaw("(f_name || ' ' || l_name) LIKE ?", ["%{$s}%"]);
+            // #1963: the same three arms as PersonsExportController::applySearch()
+            // — the stored folded columns (#1482), never the raw f_name/l_name.
+            // PostgreSQL maintains the generated columns on every write path,
+            // including the ones that bypass the model's saving hook (#815), so
+            // a row whose name kept its Arabic yeh/kaf is still found. The term
+            // is folded with the same helper the export uses; it is byte-equal
+            // to normalizeForQuery(), the folded spelling is the point.
+            $term = self::foldedTerm((string) $validated['search']);
+
+            $query->where(function ($q) use ($term) {
+                $q->where('n_code', 'LIKE', "%{$term}%")
+                    ->orWhere('full_name_folded', 'LIKE', "%{$term}%")
+                    ->orWhere('full_name_rev_folded', 'LIKE', "%{$term}%");
             });
         }
 
@@ -93,8 +124,14 @@ class PersonController extends Controller
             return response()->json(['message' => 'Person not accessible.'], 403);
         }
 
+        $data = Person::query()
+            ->select(self::PERSON_COLUMNS)
+            ->with(['unit:id,name', 'semat:id,name', 'tahsil:id,name', 'estekhdam:id,name', 'radif:id,name'])
+            ->whereKey($person->getKey())
+            ->firstOrFail();
+
         return response()->json([
-            'data' => $person->load(['unit:id,name', 'semat:id,name', 'tahsil:id,name', 'estekhdam:id,name', 'radif:id,name']),
+            'data' => $data,
         ]);
     }
 
@@ -108,6 +145,10 @@ class PersonController extends Controller
             return response()->json(['message' => 'Unit not accessible.'], 403);
         }
 
+        // Issue #1880: deliberately NOT projected. `create()` only carries the
+        // submitted attributes, so DB-generated columns (`*_folded`) cannot
+        // appear here — verified against the live model. The regression test
+        // pins this so a future `->refresh()`/`fresh()` on this path is caught.
         $person = Person::create($validated);
 
         return response()->json([
@@ -143,11 +184,17 @@ class PersonController extends Controller
             return response()->json(['message' => 'Unit not accessible.'], 403);
         }
 
-        $person->update($validated);
+        app(PersonService::class)->update($person, $validated);
+
+        $data = Person::query()
+            ->select(self::PERSON_COLUMNS)
+            ->with(['unit:id,name', 'semat:id,name'])
+            ->whereKey($person->getKey())
+            ->firstOrFail();
 
         return response()->json([
             'success' => true,
-            'data' => $person->fresh()->load(['unit:id,name', 'semat:id,name']),
+            'data' => $data,
         ]);
     }
 

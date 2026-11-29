@@ -10,10 +10,36 @@ use App\Models\UnitTypeRelationship;
 use App\Rules\PerPage;
 use App\Services\AccessService;
 use App\Services\UnitDeletionService;
+use App\Support\RootUnitPrivilege;
 use Illuminate\Http\JsonResponse;
 
 class UnitController extends Controller
 {
+    /**
+     * Issue #1880: explicit allowlist for every Unit payload this controller
+     * returns (index/show/update).
+     *
+     * `name_folded` is excluded on purpose: it is the generated Persian search
+     * column (`2026_11_14_000001_...`), query-time only.
+     *
+     * The raw PostGIS geom column is excluded on purpose (#1954): it is a
+     * stale internal WKB duplicate of lat/lng with no consumer, and nothing in
+     * `app/` writes it. The documented geometry path is `GET /api/gis/units`,
+     * which selects lat/lng explicitly — GisController.php:109-112.
+     *
+     * FK columns (`unit_type_id`, `region_id`, `parent_id`) are MANDATORY: a
+     * select without them silently nulls the eager-loaded relations (#1689).
+     * A new legitimate units column must be added here — the schema-pin test in
+     * UnitApiTest fails until it is.
+     *
+     * @var list<string>
+     */
+    public const UNIT_COLUMNS = [
+        'id', 'region_id', 'parent_id', 'name', 'unit_type_id',
+        'lat', 'lng', 'description', 'boundary_id',
+        'is_active', 'can_receive_tickets', 'created_at', 'updated_at',
+    ];
+
     public function index(UnitScopedRequest $request): array
     {
         $ids = $request->accessibleIds();
@@ -25,7 +51,9 @@ class UnitController extends Controller
         // defence in depth in case validation is ever bypassed.
         $request->validate(['per_page' => ['sometimes', new PerPage(100)]]);
         $perPage = min($request->integer('per_page', 15), 100);
-        $units = Unit::whereIn('id', $ids)
+        $units = Unit::query()
+            ->select(self::UNIT_COLUMNS)
+            ->whereIn('id', $ids)
             ->with('unitType:id,name')
             ->paginate($perPage);
 
@@ -48,8 +76,14 @@ class UnitController extends Controller
             return response()->json(['message' => 'Unit not accessible.'], 403);
         }
 
+        $data = Unit::query()
+            ->select(self::UNIT_COLUMNS)
+            ->with(['unitType:id,name', 'region:id,name', 'parent:id,name'])
+            ->whereKey($unit->getKey())
+            ->firstOrFail();
+
         return response()->json([
-            'data' => $unit->load('unitType:id,name', 'region:id,name', 'parent:id,name'),
+            'data' => $data,
         ]);
     }
 
@@ -82,6 +116,16 @@ class UnitController extends Controller
             if ($childTypeId !== UnitType::ROOT_ID) {
                 return response()->json(['message' => 'A parent unit is required for this unit type.'], 422);
             }
+
+            // Issue #1864: minting a root is a top-level action — a root has no
+            // scope anchor, so the parent-scope check above never runs for it.
+            // Kept inside the null-parent branch: the #1649 contract
+            // (non-root without a parent is 422) must not become 403.
+            if (! RootUnitPrivilege::allows($request->user())) {
+                return response()->json([
+                    'message' => 'Only an administrator can create or move a unit to the hierarchy root.',
+                ], 403);
+            }
         } else {
             $parentTypeId = Unit::query()->whereKey($validated['parent_id'])->value('unit_type_id');
 
@@ -93,6 +137,10 @@ class UnitController extends Controller
             }
         }
 
+        // Issue #1880: deliberately NOT projected. `create()` only carries the
+        // submitted attributes, so DB-generated columns (`name_folded`) cannot
+        // appear here — verified against the live model. The regression test
+        // pins this so a future `->refresh()`/`fresh()` on this path is caught.
         $unit = Unit::create($validated);
 
         // Invalidate AccessService cache if hierarchy changed (new child created)
@@ -155,6 +203,19 @@ class UnitController extends Controller
                     if ($finalTypeId !== UnitType::ROOT_ID) {
                         return response()->json(['message' => 'A parent unit is required for this unit type.'], 422);
                     }
+
+                    // Issue #1864: privileged only when this update MOVES the
+                    // unit to the root. Re-submitting the stored parent/type of
+                    // a unit that is already a root must stay editable by
+                    // whoever has it in scope (legacy/data-repair edits).
+                    $alreadyRoot = $unit->parent_id === null
+                        && (int) $unit->unit_type_id === UnitType::ROOT_ID;
+
+                    if (! $alreadyRoot && ! RootUnitPrivilege::allows($request->user())) {
+                        return response()->json([
+                            'message' => 'Only an administrator can create or move a unit to the hierarchy root.',
+                        ], 403);
+                    }
                 } else {
                     $parentTypeId = Unit::query()->whereKey($finalParentId)->value('unit_type_id');
 
@@ -194,7 +255,10 @@ class UnitController extends Controller
 
         return response()->json([
             'success' => true,
-            'data' => $unit->fresh(),
+            'data' => Unit::query()
+                ->select(self::UNIT_COLUMNS)
+                ->whereKey($unit->getKey())
+                ->firstOrFail(),
         ]);
     }
 

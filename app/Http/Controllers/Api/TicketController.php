@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\UnitScopedRequest;
 use App\Http\Resources\TicketDetailResource;
 use App\Http\Resources\TicketResource;
+use App\Jobs\SendNotificationJob;
 use App\Models\Ticket;
 use App\Models\User;
 use App\Rules\TicketTargetUnit;
@@ -53,6 +54,14 @@ class TicketController extends Controller
         'deadline', 'accepted_at', 'completed_at', 'created_at', 'updated_at',
     ];
 
+    /**
+     * #1965: mirrors the web detail modals' activity cap (#1176).
+     * TicketsInboxFlow's constant is private and PHP forbids accessing a trait
+     * constant through the trait name, so the value is duplicated here on
+     * purpose; hoisting it to a shared class is a follow-up, not this fix.
+     */
+    private const ACTIVITY_HISTORY_LIMIT = 50;
+
     public function index(UnitScopedRequest $request): AnonymousResourceCollection
     {
         $request->validate([
@@ -95,7 +104,7 @@ class TicketController extends Controller
                 'unit:id,name',
                 'user:id,n_code',
                 'assignee:id,n_code',
-                'activities' => fn ($q) => $q->latest()->with('user:id,n_code'),
+                'activities' => fn ($q) => $q->latest('id')->limit(self::ACTIVITY_HISTORY_LIMIT)->with('user:id,n_code'),
                 'attachments',
             ])),
         ]);
@@ -195,10 +204,17 @@ class TicketController extends Controller
         }
 
         $validated = $request->validate([
-            'assignee_id' => 'required|exists:users,id',
+            'assignee_id' => ['required', Rule::exists('users', 'id')->whereNull('deleted_at')],
         ]);
 
         $assignee = User::find($validated['assignee_id']);
+
+        // #1857: defense in depth. Step 1 already rejects a deactivated id, but a
+        // soft delete landing between the validation query and this lookup would
+        // leave $assignee null and turn the #205 scope check below into a 500.
+        if ($assignee === null) {
+            return response()->json(['message' => 'Assignee is deactivated or does not exist.'], 422);
+        }
 
         // Issue #205: the assignee must belong to the ticket's organizational scope
         $assigneeUnitIds = $assignee->units()->pluck('units.id')->toArray();
@@ -226,6 +242,21 @@ class TicketController extends Controller
 
         if ($transition !== self::TRANSITION_OK) {
             return response()->json(['message' => 'Closed tickets cannot be reassigned.'], 422);
+        }
+
+        // #1909: the assignee is the only party this hand-off never told.
+        // No afterCommit wrapper: atomicTransition() has already committed here.
+        if ((int) $validated['assignee_id'] !== (int) $request->user()->id) {
+            SendNotificationJob::dispatch(
+                (int) $validated['assignee_id'],
+                'ticket_assigned',
+                'تیکت به شما ارجاع شد',
+                "تیکت #{$ticket->ticket_code} به شما ارجاع شد - موضوع: {$ticket->subject}",
+                'o-ticket',
+                'text-info',
+                route('tickets.inbox', $ticket->id),
+                ['ticket_id' => (int) $ticket->id],
+            );
         }
 
         return response()->json([

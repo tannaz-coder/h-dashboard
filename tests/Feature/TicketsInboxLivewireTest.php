@@ -10,11 +10,14 @@ use App\Models\Ticket;
 use App\Models\Todo;
 use App\Models\Unit;
 use App\Models\User;
+use App\Services\CacheInvalidationServiceInterface;
 use Database\Seeders\PermissionSeeder;
 use Illuminate\Database\DatabaseManager;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Exceptions;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Session;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -63,15 +66,38 @@ class TicketsInboxLivewireTest extends TestCase
         return $user;
     }
 
+    /**
+     * The ticket factory used by the whole file.
+     *
+     * The defaults are the acting user's own unit and the acting user. They used
+     * to come from `first()` — a `LIMIT 1` with no `ORDER BY` — so Postgres could
+     * answer with any row: the ticket then landed outside the caller's scope, the
+     * inbox's scope gate refused it and the modal/forward silently no-op'd (the
+     * random-order flake behind #1882).
+     *
+     * `RefreshDatabase` rolls back but does not truncate, so anchoring on the
+     * acting user's unit is the only deterministic choice; the id-ordered
+     * lookups below are the fallback for tests that do not act as a user.
+     */
     protected function createTicket(array $overrides = []): Ticket
     {
-        $unit = $overrides['unit'] ?? Unit::first();
-        $user = $overrides['user'] ?? User::first();
+        // Never default to `Unit::first()`: `RefreshDatabase` rolls back but
+        // does not truncate, so PostgreSQL is free to return any row in
+        // physical order. A ticket could then land in the *target* unit a test
+        // just created, outside the acting user's scope — the random-order
+        // flake behind `test_forward_ignores_client_supplied_target_unit_name`
+        // and `test_bulk_complete_ignores_bulk_target_unit`. Anchor the
+        // fixture on the acting user's own unit unless the test names one.
+        $user = $overrides['user'] ?? auth()->user() ?? User::query()->orderBy('id')->first();
+        $unitId = ($overrides['unit'] ?? null)?->id
+            ?? $user?->units()->orderBy('units.id')->value('units.id')
+            ?? $user?->person?->u_id
+            ?? Unit::query()->orderBy('id')->value('id');
 
         return Ticket::create(array_merge([
             'ticket_code' => 'T'.fake()->unique()->numerify('######'),
             'user_id' => $user->id,
-            'unit_id' => $unit->id,
+            'unit_id' => $unitId,
             'subject' => 'تیکت تست',
             'content' => 'محتوای تست',
             'priority' => 'normal',
@@ -118,6 +144,25 @@ class TicketsInboxLivewireTest extends TestCase
                 return $this->inner->connection()->select($query, $bindings, $useReadPdo);
             }
         });
+    }
+
+    /**
+     * The factory must anchor its default unit on the acting user's own unit,
+     * never on whatever row `Unit::first()` happens to return. A ticket outside
+     * the caller's scope is refused by the inbox's gate (the modal stays closed,
+     * the forward no-ops) — the random-order flake behind #1882.
+     */
+    public function test_the_ticket_factory_defaults_to_the_acting_users_unit(): void
+    {
+        $decoy = Unit::create(['name' => 'واحد اول']);
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['view_assigned_tickets']);
+        $this->actingAs($user);
+
+        $ticket = $this->createTicket(['status' => 'created']);
+
+        $this->assertNotSame($decoy->id, $ticket->unit_id);
+        $this->assertSame($unit->id, $ticket->unit_id);
+        $this->assertSame($user->id, $ticket->user_id);
     }
 
     // =====================================================================
@@ -1022,6 +1067,50 @@ class TicketsInboxLivewireTest extends TestCase
             'ticket_id' => $ticket->id,
             'action' => 'forwarded',
         ]);
+    }
+
+    public function test_forward_failure_is_reported_and_shows_generic_toast(): void
+    {
+        // #1980: the catch used to swallow the exception with no report/log.
+        ['user' => $user] = $this->createUserWithUnit(['view_assigned_tickets', 'manage_unit_tickets']);
+        $this->actingAs($user);
+
+        $target = $this->createTargetUnit();
+        $ticket = $this->createTicket(['status' => 'created']);
+        $originalUnitId = $ticket->unit_id;
+
+        // Failure seam of TicketsInboxAttachmentAtomicityTest: a model event,
+        // never a raw SQL error (RefreshDatabase → SAVEPOINT).
+        TaskActivity::creating(function (): void {
+            throw new \RuntimeException('boom-forward');
+        });
+
+        Exceptions::fake();
+        Log::spy();
+
+        Livewire::test('tickets.inbox')
+            ->call('showTicket', $ticket->id)
+            ->set('targetUnitId', $target->id)
+            ->set('targetUnitName', $target->name)
+            ->set('forwardNote', 'یادداشت تست')
+            ->call('forward')
+            ->assertDispatched('swal', fn ($name, $params) => ($params[0]['title'] ?? '') === 'خطا در انجام عملیات');
+
+        Exceptions::assertReported(\RuntimeException::class);
+        Exceptions::assertReportedCount(1);
+
+        Log::shouldHaveReceived('error')
+            ->once()
+            ->with('TicketsInboxFlow::forward failed', \Mockery::on(function (array $context) use ($ticket): bool {
+                return $context['ticket_id'] === $ticket->id
+                    && $context['action'] === 'forward'
+                    && $context['exception'] instanceof \RuntimeException;
+            }));
+
+        $ticket->refresh();
+        $this->assertSame('created', $ticket->status);
+        $this->assertSame($originalUnitId, $ticket->unit_id);
+        $this->assertDatabaseMissing('task_activities', ['ticket_id' => $ticket->id]);
     }
 
     // =====================================================================
@@ -2286,6 +2375,95 @@ class TicketsInboxLivewireTest extends TestCase
         )->count(), 'Expected exactly one mass update of todos');
     }
 
+    public function test_bulk_complete_auto_completed_parent_task_invalidates_todos_report_cache(): void
+    {
+        // #1934: the auto-complete of a parent task is a query-builder mass
+        // update, so `Todo::updated` never fires. `report_todos` must be
+        // bumped manually or the todos report stays stale for its 10-min TTL.
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit([
+            'view_assigned_tickets',
+            'manage_unit_tickets',
+        ]);
+        $this->actingAs($user);
+
+        $todo = Todo::create([
+            'title' => 'وظیفه تست',
+            'start_at' => now(),
+            'is_completed' => false,
+            'unit_id' => $unit->id,
+        ]);
+
+        $ticket = $this->createTicket([
+            'status' => 'accepted',
+            'current_assignee_id' => $user->id,
+            'task_id' => $todo->id,
+            'unit' => $unit,
+            'user' => $user,
+        ]);
+
+        $cache = app(CacheInvalidationServiceInterface::class);
+        $versionBefore = $cache->getVersion('report_todos');
+
+        Livewire::test('tickets.inbox')
+            ->set('selectedTickets', [$ticket->id])
+            ->set('bulkAction', 'complete')
+            ->call('executeBulkAction')
+            ->assertDispatched('swal');
+
+        $this->assertSame('completed', $ticket->fresh()->status);
+        $this->assertTrue($todo->fresh()->is_completed);
+        $this->assertGreaterThan(
+            $versionBefore,
+            $cache->getVersion('report_todos'),
+            'Todo mass-update in bulk-complete bypasses Todo::updated; report_todos must be bumped manually.'
+        );
+    }
+
+    public function test_bulk_complete_that_leaves_the_parent_task_open_does_not_bump_todos_report_cache(): void
+    {
+        // #1934: the bump is conditional — a bulk-complete that leaves a
+        // sibling ticket open does not complete the parent task, so it must
+        // not invalidate the todos report.
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit([
+            'view_assigned_tickets',
+            'manage_unit_tickets',
+        ]);
+        $this->actingAs($user);
+
+        $todo = Todo::create([
+            'title' => 'وظیفه نیمه‌کاره',
+            'start_at' => now(),
+            'is_completed' => false,
+            'unit_id' => $unit->id,
+        ]);
+
+        $own = $this->createTicket([
+            'status' => 'accepted',
+            'current_assignee_id' => $user->id,
+            'task_id' => $todo->id,
+            'unit' => $unit,
+            'user' => $user,
+        ]);
+        $this->createTicket([
+            'status' => 'created',
+            'task_id' => $todo->id,
+            'unit' => $unit,
+            'user' => $user,
+        ]);
+
+        $cache = app(CacheInvalidationServiceInterface::class);
+        $versionBefore = $cache->getVersion('report_todos');
+
+        Livewire::test('tickets.inbox')
+            ->set('selectedTickets', [$own->id])
+            ->set('bulkAction', 'complete')
+            ->call('executeBulkAction')
+            ->assertDispatched('swal');
+
+        $this->assertFalse($todo->fresh()->is_completed);
+        $this->assertSame($versionBefore, $cache->getVersion('report_todos'));
+    }
+
     public function test_select_all_then_complete_on_pending_tab_processes_nothing(): void
     {
         ['user' => $user] = $this->createUserWithUnit(['view_assigned_tickets', 'manage_unit_tickets']);
@@ -2339,6 +2517,52 @@ class TicketsInboxLivewireTest extends TestCase
             'ticket_id' => $ticket->id,
             'action' => 'completed',
         ]);
+    }
+
+    public function test_submit_action_completion_failure_is_reported_and_shows_generic_message(): void
+    {
+        // #1980: no report/log, and the raw exception message was shown to the user.
+        ['user' => $user] = $this->createUserWithUnit(['view_assigned_tickets', 'manage_unit_tickets']);
+        $this->actingAs($user);
+
+        $ticket = $this->createTicket([
+            'status' => 'accepted',
+            'current_assignee_id' => $user->id,
+        ]);
+
+        TaskActivity::creating(function (): void {
+            throw new \RuntimeException('boom-complete');
+        });
+
+        Exceptions::fake();
+        Log::spy();
+
+        $component = Livewire::test('tickets.inbox')
+            ->call('openCompletionModal', $ticket->id)
+            ->set('completionNote', 'گزارش نهایی تست')
+            ->call('submitAction');
+
+        $component->assertHasErrors('completionNote');
+
+        Exceptions::assertReported(\RuntimeException::class);
+        Exceptions::assertReportedCount(1);
+
+        Log::shouldHaveReceived('error')
+            ->once()
+            ->with('TicketsInboxFlow::submitAction failed', \Mockery::on(function (array $context) use ($ticket): bool {
+                return $context['ticket_id'] === $ticket->id
+                    && $context['action'] === 'completed'
+                    && $context['committed'] === false;
+            }));
+
+        $message = (string) $component->errors()->first('completionNote');
+        $this->assertSame('خطایی در ثبت عملیات رخ داد. لطفاً دوباره تلاش کنید.', $message);
+        $this->assertStringNotContainsString('boom-complete', $message);
+
+        $ticket->refresh();
+        $this->assertSame('accepted', $ticket->status);
+        $this->assertNull($ticket->completed_at);
+        $this->assertDatabaseMissing('task_activities', ['ticket_id' => $ticket->id]);
     }
 
     public function test_submit_action_validates_completion_note(): void
@@ -3545,16 +3769,22 @@ class TicketsInboxLivewireTest extends TestCase
     {
         Storage::fake('local');
 
-        ['user' => $user] = $this->createUserWithUnit(['view_assigned_tickets', 'manage_unit_tickets']);
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['view_assigned_tickets', 'manage_unit_tickets']);
         $this->actingAs($user);
 
         $target = $this->createTargetUnit();
-        $a = $this->createTicket(['status' => 'accepted', 'current_assignee_id' => $user->id]);
-        $b = $this->createTicket(['status' => 'accepted', 'current_assignee_id' => $user->id]);
+        $a = $this->createTicket(['unit' => $unit, 'user' => $user, 'status' => 'accepted', 'current_assignee_id' => $user->id]);
+        $b = $this->createTicket(['unit' => $unit, 'user' => $user, 'status' => 'accepted', 'current_assignee_id' => $user->id]);
         $file = UploadedFile::fake()->create('a.pdf', 10, 'application/pdf');
 
         Livewire::test('tickets.inbox')
             ->call('openCompletionModal', $a->id)
+            // The modal's markup is always rendered, so `assertSeeHtml` says
+            // nothing about the open. Assert the state too: a ticket outside
+            // the caller's scope is refused by the gate and the modal stays
+            // closed — the failure must point at the FIRST open, not at the
+            // last assertion of the chain.
+            ->assertSet('isCompletionModalOpen', true)
             ->assertSeeHtml('wire:click="closeCompletionModal"')
             ->set('completionNote', 'یادداشت تیکت الف')
             ->set('completionFiles', [$file])

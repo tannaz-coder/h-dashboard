@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Services\CacheInvalidationServiceInterface;
+use App\Support\ScopeCacheKey;
 use App\Support\UnitAncestry;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
@@ -197,6 +198,46 @@ class Unit extends Model
         return $roots;
     }
 
+    /**
+     * Scope-rooted unit tree for the units-chart page, cached under
+     * `unit_hierarchy` (#1999).
+     *
+     * Key = the accessible-id SET (ScopeCacheKey), not the user: the tree
+     * carries no user data. `extra` keeps this entry disjoint from
+     * OrgChartController::loadSubtree() and OptionCatalog::units(), which
+     * share the same namespace + scope hash with their own `extra`.
+     *
+     * Invalidation: Unit::created/updated/deleted (AppServiceProvider) and
+     * UnitType::booted() bump `unit_hierarchy`, so create/update/delete/
+     * reparent/rename/type-change makes the entry unreachable. TTL 15 min
+     * mirrors descendantIds(). Bulk DB::table() writes bypass model events —
+     * same known limit as descendantIds(); the TTL bounds it.
+     *
+     * @param  array<int>  $accessibleIds
+     * @return Collection<int, static>
+     */
+    public static function treeForScope(array $accessibleIds): Collection
+    {
+        /** @var Collection<int, static> $tree */
+        $tree = app(CacheInvalidationServiceInterface::class)->remember(
+            'unit_hierarchy',
+            ScopeCacheKey::hash($accessibleIds),
+            function () use ($accessibleIds): Collection {
+                $rootIds = self::query()
+                    ->whereNull('parent_id')
+                    ->whereIn('id', $accessibleIds)
+                    ->pluck('id')
+                    ->all();
+
+                return self::buildTree($rootIds, $accessibleIds);
+            },
+            15,
+            ['surface' => 'units-chart'],
+        );
+
+        return $tree;
+    }
+
     public function assignedUsers(): BelongsToMany
     {
         return $this->belongsToMany(User::class, 'user_units')
@@ -247,6 +288,47 @@ class Unit extends Model
         ", $ids);
 
         return collect($results)->pluck('id');
+    }
+
+    /**
+     * کل زنجیرهٔ اجداد (همهٔ سطوح) برای یک مجموعه id — یک Recursive CTE.
+     *
+     * برخلاف ancestorIds() که فقط والد مستقیم را می‌دهد، این متد تا ریشه
+     * بالا می‌رود. خود idهای ورودی فقط اگر جدِ ورودی دیگری باشند در نتیجه
+     * می‌آیند (هم‌رفتار با expandParents قدیم در چارت واحدها).
+     *
+     * UNION (نه UNION ALL) عمدی است: چرخهٔ parent_id را خاتمه می‌دهد؛
+     * UNION ALL روی چرخه تا ابد می‌چرخد. بی‌کش: مجموعهٔ idها هر جستجو
+     * متفاوت است، پس کلید کش تقریباً هرگز hit نمی‌شود.
+     *
+     * @param  array<int>  $unitIds
+     * @return Collection<int, int>
+     */
+    public static function ancestorChainIds(array $unitIds): Collection
+    {
+        $ids = array_values(array_filter($unitIds));
+
+        if (empty($ids)) {
+            return collect();
+        }
+
+        $placeholders = implode(',', array_fill(0, count($ids), '?'));
+
+        $results = DB::select("
+            WITH RECURSIVE unit_ancestors AS (
+                SELECT p.id, p.parent_id
+                FROM units p
+                INNER JOIN units base ON base.parent_id = p.id
+                WHERE base.id IN ({$placeholders})
+                UNION
+                SELECT p.id, p.parent_id
+                FROM units p
+                INNER JOIN unit_ancestors a ON p.id = a.parent_id
+            )
+            SELECT DISTINCT id FROM unit_ancestors
+        ", $ids);
+
+        return collect($results)->pluck('id')->map(fn ($id): int => (int) $id)->values();
     }
 
     /**

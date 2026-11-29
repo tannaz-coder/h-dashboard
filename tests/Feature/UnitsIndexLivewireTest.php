@@ -9,8 +9,10 @@ use App\Models\Ticket;
 use App\Models\Todo;
 use App\Models\Unit;
 use App\Models\UnitPopulation;
+use App\Models\UnitType;
 use App\Models\User;
 use App\Services\AccessService;
+use App\Support\RoleGuard;
 use Database\Seeders\PermissionSeeder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\QueryException;
@@ -21,6 +23,7 @@ use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
 use Livewire\Features\SupportTesting\Testable;
 use Livewire\Livewire;
+use Spatie\Permission\Models\Role;
 use Tests\Support\Concerns\InteractsWithTestSetup;
 use Tests\TestCase;
 
@@ -285,6 +288,36 @@ class UnitsIndexLivewireTest extends TestCase
 
         $this->assertSame([3, 4, 5], $ids);
         $this->assertSame($ids, array_values(array_unique($ids)), 'the dropdown must not repeat a type');
+    }
+
+    public function test_allowed_unit_types_come_back_in_id_order_whatever_the_heap_layout(): void
+    {
+        // `whereIn` over a small table takes a Seq Scan, so PostgreSQL returns
+        // the rows in *physical* heap order — not id order. The suite's
+        // inserts/rollbacks leave that heap unsorted, which is how #1940's CI
+        // saw [5, 3, 4] where [3, 4, 5] was expected. The three child types
+        // below are inserted in a deliberately scrambled physical order so
+        // the regression reproduces on demand instead of depending on the
+        // ambient heap layout.
+        DB::table('unit_types')->insert([
+            ['id' => 300, 'name' => 'نوع والد', 'created_at' => now(), 'updated_at' => now()],
+            ['id' => 303, 'name' => 'نوع ۳۰۳', 'created_at' => now(), 'updated_at' => now()],
+            ['id' => 301, 'name' => 'نوع ۳۰۱', 'created_at' => now(), 'updated_at' => now()],
+            ['id' => 302, 'name' => 'نوع ۳۰۲', 'created_at' => now(), 'updated_at' => now()],
+        ]);
+        DB::table('unit_type_relationships')->insert([
+            ['child_unit_type_id' => 303, 'allowed_parent_unit_type_id' => 300, 'created_at' => now(), 'updated_at' => now()],
+            ['child_unit_type_id' => 301, 'allowed_parent_unit_type_id' => 300, 'created_at' => now(), 'updated_at' => now()],
+            ['child_unit_type_id' => 302, 'allowed_parent_unit_type_id' => 300, 'created_at' => now(), 'updated_at' => now()],
+        ]);
+
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['organization']);
+        $unit->update(['unit_type_id' => 300, 'region_id' => 1]);
+        $this->actingAs($user);
+
+        $ids = Livewire::test('units.index')->instance()->unitTypes->pluck('id')->all();
+
+        $this->assertSame([301, 302, 303], $ids);
     }
 
     public function test_allowed_unit_types_stay_finite_on_the_dropdown_reentry_path(): void
@@ -1513,5 +1546,63 @@ class UnitsIndexLivewireTest extends TestCase
 
         $stored = Unit::find($target->id)->description;
         $this->assertSame(20000, mb_strlen($stored));
+    }
+
+    // ==================== #1864: root creation/move is admin-only ====================
+
+    public function test_scoped_manager_cannot_create_root_via_save_unit(): void
+    {
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['organization']);
+        $unit->update(['unit_type_id' => 2, 'region_id' => 1]); // province level, id != 1
+        $this->actingAs($user);
+
+        Livewire::test('units.index')
+            ->set('name', 'ریشه جعلی')
+            ->set('unit_type_id', UnitType::ROOT_ID) // forged: the dropdown never offers it
+            ->set('parent_id', null)
+            ->call('saveUnit');
+
+        $this->assertDatabaseMissing('units', ['name' => 'ریشه جعلی']);
+    }
+
+    public function test_scoped_manager_cannot_move_unit_to_root(): void
+    {
+        ['user' => $user, 'unit' => $parent] = $this->createUserWithUnit(['organization']);
+        $parent->update(['unit_type_id' => 2, 'region_id' => 1]);
+        $child = Unit::create([
+            'name' => 'فرزند', 'unit_type_id' => 3,
+            'region_id' => 1, 'parent_id' => $parent->id,
+        ]);
+        $this->actingAs($user);
+
+        Livewire::test('units.index')
+            ->call('editUnit', $child->id)
+            ->set('unit_type_id', UnitType::ROOT_ID)
+            ->set('parent_id', null)
+            ->call('saveUnit');
+
+        $fresh = $child->fresh();
+        $this->assertSame($parent->id, $fresh->parent_id);
+        $this->assertSame(3, (int) $fresh->unit_type_id);
+    }
+
+    public function test_admin_can_create_root_via_save_unit(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit(['organization']);
+        Role::firstOrCreate(['name' => RoleGuard::ADMIN, 'guard_name' => 'web']);
+        $user->assignRole(RoleGuard::ADMIN);
+        $this->actingAs($user->fresh());
+
+        Livewire::test('units.index')
+            ->set('name', 'ریشه مجاز')
+            ->set('unit_type_id', UnitType::ROOT_ID)
+            ->set('parent_id', null)
+            ->call('saveUnit');
+
+        $this->assertDatabaseHas('units', [
+            'name' => 'ریشه مجاز',
+            'unit_type_id' => UnitType::ROOT_ID,
+            'parent_id' => null,
+        ]);
     }
 }

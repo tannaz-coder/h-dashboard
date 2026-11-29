@@ -15,7 +15,7 @@ which is worse than no hook. CI stays the only authority.
 | Layer | What runs | Why there |
 |---|---|---|
 | `pre-commit` | Pint on staged PHP files | Seconds; catches the most |
-| `pre-push` | **Full** PHPStan; tests only if `VERIFY_TESTS` names them | Deterministic with the baseline |
+| `pre-push` | **Full** PHPStan, plus the JS gates when the pushed range touches `resources/js/**` or `package*.json` (never `npm ci`); tests only if `VERIFY_TESTS` names them | Deterministic with the baseline |
 | CI | Everything | The final authority |
 
 - Hooks are **versioned** in `.githooks/` and activated with `core.hooksPath`, not
@@ -26,15 +26,24 @@ which is worse than no hook. CI stays the only authority.
 - `pre-push` runs PHPStan over the **whole project**, not the staged subset — a
   staged-only path is an analysis route CI never exercises, so errors surfacing only
   through dependencies would never be seen locally.
+- On the **first push of a new branch** there is no remote sha, so `pre-push` diffs the
+  branch from the merge-base with the base branch (`origin/beta`, then `upstream/beta`)
+  and falls back to **every tracked file matching the gate's pathspec** (PHP, or the JS
+  paths for the JS gates) when no base ref resolves (fork without `beta`, shallow
+  clone) — the gate runs instead of silently skipping. A docs-only new branch still
+  skips.
 - **Test selection is manual, never heuristic.** Livewire components are single-file
   Blade views, so no `app/… → tests/…` mapping exists. A heuristic could report green
   without ever running the failing test — an intermittently broken gate is worse than
   no gate.
-- `composer verify` reproduces CI's **test job, not the coverage gate**: CI also runs
-  `--parallel --coverage --min=80`, which needs pcov. Coverage is CI-only. It runs the
-  suite **serially** like `composer test`.
+- `composer verify` reproduces CI's **test job** and the **code checks** of the
+  `js-lint`/`js-typecheck` jobs (via `scripts/js-gates.sh`), not their `npm audit`
+  step — the advisory DB is live (§Dependency audits) and it needs the network —
+  and not the coverage gate: CI also runs `--parallel --coverage --min=80`, which
+  needs pcov. Coverage is CI-only. It runs the suite **serially** like `composer test`.
 - `composer verify:fast <paths>` is the **local TDD loop**: Pint runs on the named
-  paths only and PHPStan is skipped, announced by a banner. It is not CI-equivalent
+  paths only and PHPStan is skipped, announced by a banner; the JS gates always run
+  (they cost ~2 s). It is not CI-equivalent
   and never replaces the default before a push — `pre-push` still runs full PHPStan.
 - The preflight **exits 2** (distinct from 1) so callers can tell "your machine is
   wrong" from "your code is wrong". It resolves the effective test database from
@@ -141,7 +150,7 @@ XDEBUG_MODE=off php artisan test tests/Feature/TodoApiTest.php
 | Job key | Name | Gate |
 |---|---|---|
 | `lint` | Code Style (Pint) — `vendor/bin/pint --test` | **blocking** |
-| `js-lint` | JS Lint & Format (ESLint + Prettier) — `npm run lint` + `npm run format:check` | **blocking** |
+| `js-lint` | JS Lint & Format (ESLint + Prettier) — `npm run lint` + `npm run format:check` + `npm test` | **blocking** |
 | `test` | Tests & Coverage — PHP 8.5, PostGIS + Redis containers, `./vendor/bin/pest --parallel --coverage --min=80` → Codecov | **blocking** |
 | `phpstan` | PHPStan Static Analysis — `vendor/bin/phpstan analyse --no-progress` | **blocking** |
 | `js-typecheck` | Typecheck (resources/js ratchet) — `npx tsc -p tsconfig.js.json --noEmit` | **blocking** |
@@ -155,9 +164,11 @@ XDEBUG_MODE=off php artisan test tests/Feature/TodoApiTest.php
 
 **Dependency audits (#1506).** No job was added — two steps ride the existing blocking jobs, so the twelve-job count and the branch-protection required checks are unchanged. `lint` runs `composer audit --locked --format=json --no-interaction --abandoned=report` *before* `composer install` (a `--locked` audit needs only `composer.lock`, so no dependency code, script or plugin executes first) and pipes the JSON to `scripts/dependency-audit-gate.php`; `js-lint` runs `npm audit --package-lock-only --audit-level=high` before `npm ci` (the lock-only form works without `node_modules`). The **blocking set is Composer `critical`, `high` and a null severity**, and npm `high`/`critical`; `medium` (npm spells the same tier `moderate`) and `low` are printed and written to the step summary but never fail the step, and `abandoned` packages are reported without failing — `--abandoned=report` asks Composer for exactly that. Advisory-level counts, not table rows: the npm audit reports **8 advisories on 3 packages** (registry `metadata.total` 9) — concurrently, eslint and @eslint/config-array carry no advisories of their own and appear only as meta-vulnerability entries in npm's per-package report. Null blocks because Packagist serves null severities for several symfony advisories and they are real issues (path escape, host-header bypass, YAML DoS), while `--ignore-severity` cannot exclude them: Composer applies that filter only to string severities, and validates no value at all, so a `moderate` typo in place of `medium` silently switches the filter off. The script, not the exit code, is the composer decision — `composer audit` exits 1 both for an advisory and for a hard failure, while the script exits 2 when the JSON is missing/invalid or `unreachable-repositories` is non-empty (the advisory list cannot then be proven complete). The advisory DB is live: a new advisory can redden an unrelated PR, and the fix is a lock refresh in its own PR or a documented allowlist — never `continue-on-error`, `--ignore-severity` or `npm audit fix --force`.
 
+**JS unit tests (#1944).** Vitest `^5.1.2` rides the same blocking `js-lint` job as a step after format:check — no job was added, so the twelve-job / nine-blocking contract is unchanged. Tests live in `tests/js/` (outside `resources/js/`) deliberately: `tsconfig.js.json` includes only `resources/js/**/*`, so tests under `resources/js/` would enter the `tsc` ratchet (#1453) and the `js-typecheck` job. `vitest.config.js` is separate from `vite.config.js`, so the Laravel/Tailwind plugins are not loaded. `eslint`/`prettier` still glob only `resources/js/**/*.js`, so `tests/js` is not linted or formatted — the same gap `tests/e2e` has, a known trade-off. `passWithNoTests` is intentionally NOT enabled (a green empty suite would hide a broken include glob); runner and seed tests ship together. Source files are not refactored for testability: the `Alpine.data()` factories are reached through a three-line stub.
+
 **Production dependency surface (#1749).** The same `lint` job runs `php scripts/assert-prod-dependency-surface.php` right after the lock check. It asserts that `laravel/boost` and `laravel/tinker` are not in `require`/lock `packages`, and that every lock `packages` entry is reachable from the `require` roots. The reachability half is the point: `composer update --lock` after moving a package in `composer.json` changes only `content-hash`, leaves the package in `packages`, and still passes `composer validate --strict --check-lock` — so production would keep installing it. `composer verify` runs the same guard as step 3d.
 
-`mutation` runs on every PR — checkout → Composer install → migrations → `pest --mutate --parallel --covered-only --min=41`, with no `npm ci` and no Vite build (#1185). It is blocking since #1502: the threshold is a ratchet on the measured beta floor (41.84%, 359/858 mutants on `46f9cbc`), chosen with a ~0.8pp noise margin, so a single flaky mutant cannot redden it while a real regression can. It still runs in parallel with `e2e`, so while green it adds no wall time. The job's `timeout-minutes: 45` is a cap, not the expected duration (~30 min typical).
+`mutation` runs on every PR — checkout → Composer install → migrations → `pest --mutate --parallel --covered-only --min=41`, with no `npm ci` and no Vite build (#1185). It is blocking since #1502: the threshold is a ratchet on the measured beta floor (41.84%, 359/858 mutants on `46f9cbc`), chosen with a ~0.8pp noise margin, so a single flaky mutant cannot redden it while a real regression can. It still runs in parallel with `e2e`, so while green it adds no wall time. The job's `timeout-minutes: 60` is a cap, not the expected duration (~42 min typical; 1004 mutants on #1893, which is what raised the cap from 45).
 
 > Derivation, re-run after any workflow change — no hand count:
 > ```bash

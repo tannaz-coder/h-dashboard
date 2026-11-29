@@ -73,29 +73,27 @@ return new class extends Component
     {
         $accessibleIds = app(AccessService::class)->accessibleUnitIds();
 
-        // Issue #819: unconditional scope predicate. `whereIn()` at the top level
-        // would degrade the builder to Query\Builder for `(clone $query)->with()`,
-        // so the predicate goes inside a closure — still unconditional, still
-        // fail-closed on an empty scope (`[]` compiles to `0 = 1`).
-        $query = Todo::query()
-            ->where(function ($q) use ($accessibleIds) {
-                $q->whereIn('unit_id', $accessibleIds);
-            })
+        // Issue #819 / #1872: unconditional, fail-closed scope predicate that
+        // also honours the null-unit contract (#838) — a unit-less todo belongs
+        // to its creator. `accessibleTo()` wraps the predicate in its own
+        // `where(function…)` on the Eloquent builder, so `(clone $query)->with()`
+        // stays on the Eloquent builder and an empty scope still compiles to
+        // `0 = 1`.
+        $query = Todo::accessibleTo($accessibleIds, auth()->id())
             ->when($this->selectedUnitId, fn ($q) => $q->where('unit_id', $this->selectedUnitId));
 
+        // #1942 — window membership is overlap, not "starts inside": a todo
+        // that began before `from` but is still live in the window belongs to
+        // the report, and so does one that runs past `to`. `end_at IS NULL` is
+        // open-ended (#1792), never out of range. The upper bound sits on
+        // `start_at` only — a todo starting after `to` is outside the window.
         if ($from = JalaliDateRange::parse($this->dateFrom)) {
-            $query->where('start_at', '>=', $from);
+            $query->where(function ($q) use ($from) {
+                $q->whereNull('end_at')->orWhere('end_at', '>=', $from);
+            });
         }
         if ($to = JalaliDateRange::parse($this->dateTo, endOfDay: true)) {
-            // #1792 — a todo with no end date is open-ended, not out of range.
-            // The upper bound on start_at keeps the window honest for those rows
-            // too: without it a dateless todo starting after `to` would count in
-            // completed/pending while `byDay` (which only materialises from..to)
-            // has no day for it.
-            $query->where('start_at', '<=', $to)
-                ->where(function ($q) use ($to) {
-                    $q->where('end_at', '<=', $to)->orWhereNull('end_at');
-                });
+            $query->where('start_at', '<=', $to);
         }
 
         $aggregates = $this->aggregatePayload($accessibleIds, $query);
@@ -162,17 +160,39 @@ return new class extends Component
         $data = $cache->remember(
             'report_todos',
             \App\Support\ScopeCacheKey::hash($accessibleIds),
-            function () use ($accessibleIds, $query): array {
+            function () use ($query): array {
                 $now = now();
-                $completed = (clone $query)->where('is_completed', true)->count();
-                $pending = (clone $query)->where('is_completed', false)->count();
-                $overdue = (clone $query)->where('is_completed', false)
-                    ->whereNotNull('end_at')->where('end_at', '<', $now)->count();
 
-                $byUnit = Todo::selectRaw('COALESCE(units.name, ?) as unit_name, COUNT(*) as count', ['نامشخص'])
-                    ->whereIn('todos.unit_id', $accessibleIds)
-                    ->when($this->selectedUnitId, fn ($q) => $q->where('todos.unit_id', $this->selectedUnitId))
+                // #1993 — one conditional aggregate instead of three counts; predicates are
+                // identical to the old where() chains. `toBase()->first()` + `?? 0` is the
+                // advanced report's PHPStan-clean pattern (advanced.blade.php:377-391).
+                $stats = (clone $query)
+                    ->selectRaw(
+                        'COUNT(*) FILTER (WHERE is_completed) AS completed, '
+                        .'COUNT(*) FILTER (WHERE NOT is_completed) AS pending, '
+                        .'COUNT(*) FILTER (WHERE NOT is_completed AND end_at IS NOT NULL AND end_at < ?) AS overdue',
+                        [$now]
+                    )
+                    ->toBase()
+                    ->first();
+
+                $completed = (int) ($stats->completed ?? 0);
+                $pending = (int) ($stats->pending ?? 0);
+                $overdue = (int) ($stats->overdue ?? 0);
+
+                // #1858 — the unit bars describe the same window as the totals:
+                // cloning the filtered query carries the scope, `selectedUnitId`
+                // and #1792's open-ended `end_at` arm in one place, so a new
+                // filter on `$query` reaches `byUnit` for free. `leftJoin`, never
+                // `join`: a todo whose unit row is missing still lands in
+                // «نامشخص» instead of silently dropping out of the sum.
+                //
+                // #1872 — `$query` starts from `Todo::accessibleTo()`, so the
+                // null-unit arm (a unit-less todo belongs to its creator) is
+                // already part of the clone; no second predicate is needed here.
+                $byUnit = (clone $query)
                     ->leftJoin('units', 'todos.unit_id', '=', 'units.id')
+                    ->selectRaw('COALESCE(units.name, ?) as unit_name, COUNT(*) as count', ['نامشخص'])
                     ->groupBy('unit_name')
                     ->pluck('count', 'unit_name')
                     ->toArray();
@@ -211,7 +231,18 @@ return new class extends Component
                 'unit' => $this->selectedUnitId,
                 'from' => $this->dateFrom,
                 'to' => $this->dateTo,
+                // #1942 — the window predicate became overlap; nothing bumps the
+                // version on deploy, so the key changes to keep a pre-fix payload
+                // out of the 10-minute TTL (same precedent as #1794).
+                'window' => 'overlap',
                 'hierarchy' => $cache->getVersion('unit_hierarchy'),
+                // #1858 — `byUnit` moved from all-time to windowed and nothing
+                // bumps the version on deploy; without this discriminator the
+                // pre-fix payload survives the 10-minute TTL (#1794 precedent).
+                'byunit' => 'windowed',
+                // #1872 — null-unit todos are per-user, so the cached aggregate
+                // must not be shared across users with the same unit scope.
+                'uid' => auth()->id(),
             ],
         );
 

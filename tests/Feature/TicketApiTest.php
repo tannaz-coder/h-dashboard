@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Http\Controllers\Api\TicketController;
 use App\Models\Attachment;
 use App\Models\Person;
+use App\Models\TaskActivity;
 use App\Models\Ticket;
 use App\Models\TicketComment;
 use App\Models\Unit;
@@ -202,6 +203,89 @@ class TicketApiTest extends TestCase
         // #1189: detail responses keep `content` with its real value.
         $response->assertStatus(200)
             ->assertJson(['data' => ['subject' => 'Show Me', 'content' => 'Body']]);
+    }
+
+    public function test_show_caps_activities_at_the_newest_50_by_id(): void
+    {
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(
+            ['create_ticket', 'view_assigned_tickets', 'view_all_tickets', 'manage_unit_tickets'],
+            'admin'
+        );
+
+        $ticket = Ticket::create([
+            'ticket_code' => 'T-1965',
+            'user_id' => $user->id,
+            'unit_id' => $unit->id,
+            'subject' => 'Long history',
+            'content' => 'Body',
+            'priority' => 'normal',
+            'status' => 'created',
+        ]);
+
+        // #1965: 60 activities. created_at DESCENDS as id ASCENDS on purpose:
+        // the fix must select the newest 50 by id (the web modal's
+        // `latest('id')`), not by created_at. A `latest()` regression returns
+        // the other 50 rows here.
+        $rows = collect(range(1, 60))->map(fn (int $i): array => [
+            'ticket_id' => $ticket->id,
+            'user_id' => $user->id,
+            'action' => 'created',
+            'description' => "activity {$i}",
+            'is_internal' => false,
+            'created_at' => now()->subMinutes($i),
+            'updated_at' => now()->subMinutes($i),
+        ])->all();
+
+        DB::table('task_activities')->insert($rows);
+
+        // The Postgres sequence is not reset between tests, so read the ids
+        // back instead of assuming they start at 1.
+        $ids = DB::table('task_activities')
+            ->where('ticket_id', $ticket->id)
+            ->orderBy('id')
+            ->pluck('id')
+            ->all();
+
+        $token = $this->createApiToken($user, ['tickets:read']);
+        $response = $this->apiGet("/api/tickets/{$ticket->id}", $token);
+
+        $response->assertStatus(200)->assertJsonCount(50, 'data.activities');
+
+        $expected = array_map('intval', array_reverse(array_slice($ids, -50)));
+        $returned = array_map('intval', collect($response->json('data.activities'))->pluck('id')->all());
+
+        $this->assertSame($expected, $returned);
+    }
+
+    /**
+     * #1925: `activities` is `TaskActivity`, not `ActivityLog`. Pin the exact
+     * serialized key set so a future column added to `task_activities` (an
+     * operator IP/user-agent, for example) cannot leak through this endpoint
+     * unnoticed. A "no ip_address key" assertion alone would pass today and
+     * prove nothing.
+     */
+    public function test_show_activities_expose_only_task_activity_fields(): void
+    {
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['create_ticket', 'view_assigned_tickets', 'view_all_tickets', 'manage_unit_tickets'], 'admin');
+        $ticket = Ticket::create(['ticket_code' => 'T-ACT', 'user_id' => $user->id, 'unit_id' => $unit->id, 'subject' => 'Activities', 'content' => 'Body', 'priority' => 'normal', 'status' => 'created']);
+
+        TaskActivity::create([
+            'ticket_id' => $ticket->id,
+            'user_id' => $user->id,
+            'action' => 'created',
+            'description' => 'x',
+        ]);
+
+        $token = $this->createApiToken($user, ['tickets:read']);
+        $response = $this->apiGet("/api/tickets/{$ticket->id}", $token);
+
+        $response->assertStatus(200);
+        $keys = array_keys($response->json('data.activities.0'));
+
+        $this->assertEqualsCanonicalizing(
+            ['id', 'ticket_id', 'user_id', 'action', 'description', 'to_unit_id', 'to_user_id', 'is_internal', 'created_at', 'updated_at', 'user'],
+            $keys,
+        );
     }
 
     public function test_user_can_create_ticket(): void
@@ -879,6 +963,36 @@ class TicketApiTest extends TestCase
             ->assertJson(['data' => ['status' => 'forwarded', 'current_assignee_id' => $user2->id]]);
     }
 
+    public function test_cannot_assign_ticket_to_soft_deleted_user(): void
+    {
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(
+            ['create_ticket', 'view_assigned_tickets', 'view_all_tickets', 'manage_unit_tickets'],
+            'admin'
+        );
+        $ticket = Ticket::create([
+            'ticket_code' => 'T-1857', 'user_id' => $user->id, 'unit_id' => $unit->id,
+            'subject' => 'Assign to deactivated', 'content' => 'Body',
+            'priority' => 'normal', 'status' => 'created',
+        ]);
+
+        // Same unit on purpose: the ONLY reason to reject is the soft delete,
+        // not the #205 scope check.
+        $deactivated = $this->createSecondUserInUnit($unit);
+        $deactivated->delete();
+        $this->assertSoftDeleted('users', ['id' => $deactivated->id]);
+
+        $token = $this->createApiToken($user, ['tickets:write']);
+        $response = $this->apiPost("/api/tickets/{$ticket->id}/assign", [
+            'assignee_id' => $deactivated->id,
+        ], $token);
+
+        $response->assertStatus(422)->assertJsonValidationErrors('assignee_id');
+
+        $fresh = $ticket->fresh();
+        $this->assertSame('created', $fresh->status);
+        $this->assertNull($fresh->current_assignee_id);
+    }
+
     public function test_index_rejects_invalid_status_filter(): void
     {
         ['user' => $user] = $this->createUserWithUnit(['create_ticket', 'view_assigned_tickets', 'view_all_tickets', 'manage_unit_tickets'], 'admin');
@@ -937,8 +1051,10 @@ class TicketApiTest extends TestCase
     /**
      * Issue #1276 — attachments left the public disk, so the app can no longer
      * build `baseUrl + '/storage/' + file_path`. The detail payload carries an
-     * absolute API download URL instead; `file_path` stays for compatibility
-     * (deprecated, not removed).
+     * absolute API download URL instead.
+     *
+     * Issue #1953 — `file_path` is no longer part of the payload; the key set
+     * is an explicit allowlist and the private-disk layout must not leak.
      */
     public function test_api_detail_exposes_the_attachment_download_url(): void
     {
@@ -964,7 +1080,16 @@ class TicketApiTest extends TestCase
         $response->assertStatus(200)
             ->assertJsonPath('data.attachments.0.id', $attachment->id)
             ->assertJsonPath('data.attachments.0.url', $url)
-            ->assertJsonPath('data.attachments.0.file_path', 'attachments/report.pdf');
+            ->assertJsonPath('data.attachments.0.file_name', 'report.pdf')
+            ->assertJsonMissingPath('data.attachments.0.file_path');
+
+        $this->assertEqualsCanonicalizing(
+            [
+                'id', 'ticket_id', 'user_id', 'file_name', 'file_size',
+                'activity_id', 'created_at', 'updated_at', 'url',
+            ],
+            array_keys($response->json('data.attachments.0')),
+        );
 
         // The app's URL must be the token-authenticated API route, never the
         // web route (which `unit_context` redirects for a sessionless token).

@@ -27,6 +27,23 @@ return new class extends Component
 
     public int $directUserCount = 0;
 
+    /**
+     * سقف matchهای جستجو (قبل از expand). درخت با جستجو فیلتر نمی‌شود —
+     * فقط شاخه‌ها باز می‌شوند — پس سقف هیچ matchی را از دید کاربر پنهان نمی‌کند.
+     */
+    private const SEARCH_MATCH_LIMIT = 50;
+
+    /** سقف roster پنل جزئیات — هم‌تراز چارت سازمانی (#1746/#1753). */
+    private const ROSTER_LIMIT = 20;
+
+    /**
+     * ردیف‌های سقف‌دار roster برای پنل جزئیات.
+     * آرایهٔ ساده (نه مدل) تا در round-tripهای بعدی هیچ کوئری users/person نزند.
+     *
+     * @var array<int, array{id: int, name: string}>
+     */
+    public array $assignedUserRows = [];
+
     // Issue #1632: the route gate (`role_or_permission:organization`) runs only
     // on the full page load, never on `/livewire/update`, so it is re-checked here.
     public function boot(): void
@@ -44,8 +61,11 @@ return new class extends Component
     }
 
     /**
-     * Livewire restores Eloquent models by key only, so the in-memory
-     * childrenRecursive tree from buildTree() does not survive toggle().
+     * Livewire restores Eloquent models by key only (ModelSynth stores
+     * class+key, never attributes/relations), so the childrenRecursive tree
+     * from buildTree() does not survive toggle(). loadData() reattaches it —
+     * now from the versioned tree cache, so a round-trip costs no unit-table
+     * query (#1999).
      */
     public function hydrate(): void
     {
@@ -71,16 +91,15 @@ return new class extends Component
         return $ids;
     }
 
+    /**
+     * Scope-rooted tree. Cheap after the first call: treeForScope() is a
+     * versioned cache read keyed by the accessible-id SET (#1999).
+     */
     public function loadData(): void
     {
-        $accessibleIds = app(AccessService::class)->accessibleUnitIds();
-
-        $rootIds = Unit::whereNull('parent_id')
-            ->whereIn('id', $accessibleIds)
-            ->pluck('id')
-            ->all();
-
-        $this->rootUnits = Unit::buildTree($rootIds, $accessibleIds);
+        $this->rootUnits = Unit::treeForScope(
+            app(AccessService::class)->accessibleUnitIds()
+        );
     }
 
     public function updatedSearch(): void
@@ -96,25 +115,21 @@ return new class extends Component
         $term = trim($this->search);
 
         if (mb_strlen($term) > 2) {
-            $matchingUnits = Unit::where('name', 'LIKE', '%'.self::escapeLikeWildcards($term).'%')
+            // سقف روی matchها + ترتیب قطعی: بدون ORDER BY، limit() در
+            // Postgres غیرقطعی است و تست سقف flaky می‌شود.
+            $matchingIds = Unit::where('name', 'LIKE', '%'.self::escapeLikeWildcards($term).'%')
                 ->whereIn('id', $accessibleIds)
-                ->get();
+                ->orderBy('id')
+                ->limit(self::SEARCH_MATCH_LIMIT)
+                ->pluck('id')
+                ->all();
 
-            foreach ($matchingUnits as $unit) {
-                $this->expandParents($unit);
-            }
-
-            $this->expanded = array_unique($this->expanded);
-        }
-    }
-
-    protected function expandParents($unit): void
-    {
-        if ($unit->parent_id) {
-            $this->expanded[] = (string) $unit->parent_id;
-            $parent = Unit::find($unit->parent_id);
-            if ($parent) {
-                $this->expandParents($parent);
+            if ($matchingIds !== []) {
+                // یک Recursive CTE برای همهٔ matchها، مستقل از تعداد و عمق
+                // (قبلاً به‌ازای هر سطحِ هر match یک کوئری جدا زده می‌شد).
+                $this->expanded = Unit::ancestorChainIds($matchingIds)
+                    ->map(fn (int $id): string => (string) $id)
+                    ->all();
             }
         }
     }
@@ -138,10 +153,30 @@ return new class extends Component
             return;
         }
 
-        $this->selectedUnit = Unit::with(['parent', 'unitType', 'assignedUsers.person', 'person'])->find($id);
+        // شمارش با subquery — roster دیگر برای count() بارگذاری نمی‌شود.
+        $this->selectedUnit = Unit::with(['parent', 'unitType'])
+            ->withCount('assignedUsers')
+            ->find($id);
+
         $descendantIds = Unit::descendantIds($id)->filter(fn ($did) => $did != $id)->values();
         $this->descendantUserCount = User::whereHas('units', fn ($q) => $q->whereIn('unit_id', $descendantIds))->count();
-        $this->directUserCount = $this->selectedUnit->assignedUsers->count();
+
+        // سقف در SQL؛ فقط ۲۰ ردیف + personهایشان hydrate می‌شود (۲ کوئری).
+        // orderBy('users.id') ترتیب ردیف‌ها را قطعی می‌کند. از User::query()
+        // استفاده می‌شود تا نوع Collection<int, User> برای map مشخص باشد.
+        $this->assignedUserRows = User::query()
+            ->whereHas('units', fn ($q) => $q->where('unit_id', $id))
+            ->with('person')
+            ->orderBy('users.id')
+            ->limit(self::ROSTER_LIMIT)
+            ->get()
+            ->map(fn (User $u) => [
+                'id' => $u->id,
+                'name' => trim($u->person->f_name.' '.$u->person->l_name),
+            ])
+            ->all();
+
+        $this->directUserCount = (int) $this->selectedUnit->assigned_users_count;
     }
 }; ?>
 
@@ -184,14 +219,17 @@ return new class extends Component
                 </div>
                 <div class="mt-4">
                     <h4 class="font-bold text-xs mb-2">کاربران این واحد:</h4>
-                    @forelse($selectedUnit->assignedUsers as $u)
+                    @forelse($assignedUserRows as $row)
                     <div class="flex items-center gap-2 p-2 bg-base-200/50 rounded mb-1">
                         <x-icon name="o-user" class="w-4 h-4" />
-                        <span class="text-xs">{{ $u->person?->f_name }} {{ $u->person?->l_name }}</span>
+                        <span class="text-xs">{{ $row['name'] }}</span>
                     </div>
                     @empty
                     <p class="text-xs opacity-50">کاربری ندارد</p>
                     @endforelse
+                    @if($directUserCount > count($assignedUserRows))
+                    <p class="text-xs opacity-60 mt-1">و {{ $directUserCount - count($assignedUserRows) }} کاربر دیگر در این واحد</p>
+                    @endif
                 </div>
             </x-card>
             @else

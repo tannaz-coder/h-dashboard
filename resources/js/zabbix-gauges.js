@@ -34,8 +34,9 @@
  * Entry points: bootstrap registers the factory on `alpine:init`
  * and calls `setupZabbixPoller()` there; this module re-runs the
  * poller setup on `livewire:init` / `livewire:navigated` (each run
- * clears the previous timer and resets the state, matching the
- * original IIFE).
+ * clears the previous timer — even on a page without gauges — and a
+ * page that has gauges then resets the shared state and rebuilds the
+ * poller, matching the original IIFE).
  */
 
 import { ApiAuthError, apiFetch, isAuthFailed } from './api-fetch';
@@ -51,6 +52,8 @@ function ensureGaugeState() {
     loaded: false,
     subscribers: [],
     timer: null,
+    /** @type {(() => void) | null} */
+    onVisibilityChange: null,
   });
 }
 
@@ -142,7 +145,7 @@ export function registerSignalGauge(Alpine) {
         return '—';
       }
       const ms = this.responseTime * 1000;
-      return ms >= 1 ? Math.round(ms) : ms.toFixed(1);
+      return ms >= 1 ? String(Math.round(ms)) : ms.toFixed(1);
     },
 
     get responseTimeColorClass() {
@@ -208,6 +211,10 @@ export function registerTrafficChart(Alpine) {
     chart: null,
     /** @type {ReturnType<typeof setInterval> | null} */
     timer: null,
+    /** درخواست در حال پرواز — گاردِ بازگشت تب (#1889) */
+    inflight: false,
+    /** @type {(() => void) | null} */
+    onVisibilityChange: null,
 
     init() {
       const ds = this.$el.dataset;
@@ -216,6 +223,11 @@ export function registerTrafficChart(Alpine) {
       this.chartTitle = ds.title || 'Traffic';
       const duration = parseInt(ds.duration ?? '', 10);
       this.duration = Number.isFinite(duration) ? duration : 3600;
+
+      // #1889: الگوی signalGauge (`this.bound`, :99/:170-179) — هندلر روی
+      // خود کامپوننت می‌ماند تا در destroy() دقیقاً همان رفرنس حذف شود.
+      this.onVisibilityChange = this.handleVisibilityChange.bind(this);
+      document.addEventListener('visibilitychange', this.onVisibilityChange);
 
       this.start();
     },
@@ -258,14 +270,44 @@ export function registerTrafficChart(Alpine) {
           ],
         });
 
-        this.load();
-        // ۶۰ ثانیه، نه ۱۰: هر نمودار یک درخواست به `/api/zabbix/traffic`
-        // می‌زند و این مسیر زیر `throttle:api-user` است (۶۰ درخواست در
-        // دقیقه برای کل کاربر). با ۲۵ شبکه و چرخهٔ ۱۰ ثانیه‌ای یعنی
-        // ۱۵۰ درخواست در دقیقه و ۴۲۹ قطعی. بازهٔ زمانی نمودار از ۳۰
-        // دقیقه شروع می‌شود، پس تازه‌سازی دقیقه‌ای کافی است.
-        this.timer = setInterval(() => this.load(), 60000);
+        // #1889: تبِ پنهان نه درخواست می‌زند نه تایمر می‌سازد؛
+        // handleVisibilityChange هنگام visible شدن همین کار را می‌کند.
+        if (document.visibilityState === 'visible') {
+          this.load();
+          this.scheduleTimer();
+        }
       });
+    },
+
+    scheduleTimer() {
+      // ۶۰ ثانیه، نه ۱۰: هر نمودار یک درخواست به `/api/zabbix/traffic`
+      // می‌زند و این مسیر زیر `throttle:api-user` است (۶۰ درخواست در
+      // دقیقه برای کل کاربر). با ۲۵ شبکه و چرخهٔ ۱۰ ثانیه‌ای یعنی
+      // ۱۵۰ درخواست در دقیقه و ۴۲۹ قطعی. بازهٔ زمانی نمودار از ۳۰
+      // دقیقه شروع می‌شود، پس تازه‌سازی دقیقه‌ای کافی است.
+      this.stopTimer();
+      this.timer = setInterval(() => this.load(), 60000);
+    },
+
+    stopTimer() {
+      if (this.timer) {
+        clearInterval(this.timer);
+        this.timer = null;
+      }
+    },
+
+    handleVisibilityChange() {
+      if (document.visibilityState === 'hidden') {
+        this.stopTimer();
+        return;
+      }
+      // #1532: لَچ احراز هویت ترمینال است؛ بازگشت تب آن را زنده نکند.
+      if (isAuthFailed()) return;
+      if (!this.chart || this.timer) return;
+      // #1889: اگر درخواستِ قبل از پنهان‌شدن هنوز در پرواز است،
+      // درخواست دوم نساز؛ همان جواب تازه است.
+      if (!this.inflight) this.load();
+      this.scheduleTimer();
     },
 
     reload() {
@@ -282,6 +324,7 @@ export function registerTrafficChart(Alpine) {
       if (isAuthFailed()) {
         return;
       }
+      this.inflight = true;
       if (show) {
         this.loading = true;
       }
@@ -312,10 +355,7 @@ export function registerTrafficChart(Alpine) {
       } catch (e) {
         // #1532: terminal — stop the timer, let the one banner speak.
         if (e instanceof ApiAuthError) {
-          if (this.timer) {
-            clearInterval(this.timer);
-            this.timer = null;
-          }
+          this.stopTimer();
           this.error = null;
 
           return;
@@ -332,6 +372,7 @@ export function registerTrafficChart(Alpine) {
 
         this.error = 'خطا در دریافت داده‌های ترافیک';
       } finally {
+        this.inflight = false;
         if (show) {
           this.loading = false;
         }
@@ -339,8 +380,10 @@ export function registerTrafficChart(Alpine) {
     },
 
     destroy() {
-      if (this.timer) {
-        clearInterval(this.timer);
+      this.stopTimer();
+      if (this.onVisibilityChange) {
+        document.removeEventListener('visibilitychange', this.onVisibilityChange);
+        this.onVisibilityChange = null;
       }
       if (this.chart) {
         this.chart.destroy();
@@ -358,6 +401,28 @@ export function setupZabbixPoller() {
   // 14 devices, each gauge's 30-second loop made 28 requests per
   // minute and the page fell over with 429 "Too Many Attempts"
   // after a few seconds. Now each cycle = one request.
+  const state = ensureGaugeState();
+
+  // #1890: the previous page's poller must die even when THIS page has no
+  // gauges. This clear used to sit after the `#wireless-item-ids` guard, so
+  // leaving /it/wireless returned early and left a 30 s interval alive on
+  // every other page (2 req/min to /api/zabbix/multi-latest, forever).
+  //
+  // #1914: the same applies to the visibility listener — it must be removed
+  // before the guard, or it survives navigation with the old page's itemIds.
+  const stopTimer = () => {
+    if (state.timer) {
+      clearInterval(state.timer);
+      state.timer = null;
+    }
+  };
+  stopTimer();
+
+  if (state.onVisibilityChange) {
+    document.removeEventListener('visibilitychange', state.onVisibilityChange);
+    state.onVisibilityChange = null;
+  }
+
   const block = document.getElementById('wireless-item-ids');
   if (!block) {
     return;
@@ -370,15 +435,14 @@ export function setupZabbixPoller() {
     itemIds = [];
   }
 
-  const state = ensureGaugeState();
   const REFRESH_MS = 30000;
   // The endpoint's validation cap = 100 items per request.
   const CHUNK = 90;
 
-  if (state.timer) {
-    clearInterval(state.timer);
-    state.timer = null;
-  }
+  // #1890: data resets stay here — they describe the gauges on THIS page,
+  // and only exist when there are gauges. `state.loading` is deliberately
+  // NOT reset: it is the in-flight guard that stops the alpine:init +
+  // livewire:init pair from firing two boot requests.
   state.values = {};
   state.error = null;
   state.loaded = false;
@@ -474,8 +538,42 @@ export function setupZabbixPoller() {
     }
   };
 
-  load();
-  state.timer = setInterval(load, REFRESH_MS);
+  // #1914: Page Visibility. A hidden tab must not poll: the browser only
+  // throttles the timer, it does not stop it. On return to visible we issue
+  // one immediate request and rebuild the 30 s interval.
+  const scheduleTimer = () => {
+    if (state.timer) {
+      return;
+    }
+    state.timer = setInterval(load, REFRESH_MS);
+  };
+
+  const handleVisibilityChange = () => {
+    if (document.visibilityState === 'hidden') {
+      stopTimer();
+
+      return;
+    }
+    // #1532: the auth latch is terminal — a tab switch must not reset it.
+    if (isAuthFailed()) {
+      return;
+    }
+    if (state.timer) {
+      return;
+    }
+    // `load()` dedupes an in-flight request via `state.loading`.
+    load();
+    scheduleTimer();
+  };
+
+  state.onVisibilityChange = handleVisibilityChange;
+  document.addEventListener('visibilitychange', handleVisibilityChange);
+
+  // No initial load while hidden: the first visible transition triggers it.
+  if (document.visibilityState === 'visible') {
+    load();
+    scheduleTimer();
+  }
 }
 
 document.addEventListener('livewire:init', setupZabbixPoller);

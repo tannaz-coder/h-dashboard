@@ -55,7 +55,7 @@ All `/api/*` routes require `auth:sanctum` (Bearer token) **and a token ability*
 | POST | `/api/hardware/bulk-mark` | `{ids: [...], mark: true/false}` — at most 500 ids; more → 422 (#1778) |
 | POST | `/api/hardware/bulk-delete` | `{ids: [...]}` — at most 500 ids; more → 422 (#1778) |
 | GET | `/api/hardware/{hardware}/audits` | Paginated audit trail — filters: `field`, `user_id`, `date_from`, `date_to`, `action`, `source`, `per_page` (max 50) |
-| GET | `/api/hardware/{hardware}/audits/export` | Export audit trail as Excel/CSV (compliance report, Jalali dates) |
+| GET | `/api/hardware/{hardware}/audits/export` | Export audit trail as Excel/CSV (compliance report, Jalali dates, **without operator IP/user-agent**) |
 | GET | `/api/hardware/{hardware}/audits/{audit}` | Single audit record with full field diff + Persian labels |
 | POST | `/api/hardware/{hardware}/audits/{audit}/rollback` | `{field: ...}` — restore a field to its previous value; creates a new `rollback` audit entry |
 
@@ -80,7 +80,9 @@ Unified field-level audit trail (merged with the old `/history` system; `hardwar
 - `field` (filter by changed field), `user_id`, `date_from`, `date_to`
 - `action` (created/updated/deleted/bulk_mark/bulk_delete/rollback), `source` (web/api/import/bulk)
 
-**Response:** Paginated audits with user info (n_code, name), source, IP, ISO + Jalali timestamps, and field-level changes.
+**Response:** Paginated audits with user info (n_code, name), source, ISO + Jalali timestamps, and field-level changes.
+
+**Privacy (#1925):** Operator `ip_address`/`user_agent` are never returned by any `/api/*` endpoint. They remain visible only in the hardware audit modal on the web (`manage_hardware`) and the activity-log page (`manage_users`).
 
 **Scope:** Respects organizational scope — users only see audits for hardware in their accessible units (403 otherwise).
 
@@ -146,7 +148,7 @@ Unified field-level audit trail (merged with the old `/history` system; `hardwar
 |---|---|---|
 | GET | `/api/tickets` | List with filters: `status`, `priority`, `unit_id`, `assignee_id` |
 | POST | `/api/tickets` | Create ticket. The target unit must be both `is_active` and `can_receive_tickets`; otherwise **422** with `errors.unit_id`. Clients should key on `errors.unit_id`, not on the message text. `PUT` never retargets `unit_id`. |
-| GET | `/api/tickets/{ticket}` | Show details |
+| GET | `/api/tickets/{ticket}` | Show details. `activities` is capped at the newest 50 rows (the web modal's #1176 cap); older rows are not returned. |
 | PUT | `/api/tickets/{ticket}` | Update subject/content/priority/deadline. **422** if the ticket is closed (`completed`/`rejected`/archived). |
 | DELETE | `/api/tickets/{ticket}` | Delete. **422** if the ticket is closed (`completed`/`rejected`/archived) — `Closed tickets cannot be deleted.`; **422** `Ticket no longer exists.` if the row vanished between binding and the lock. A successful delete writes a `deleted` row to `activity_logs` (subject = the ticket) before the row, its comments and its attachments go away. |
 | POST | `/api/tickets/{ticket}/assign` | Assign to user |
@@ -227,7 +229,7 @@ filters on `completed_at IS NOT NULL`, and without it those queries full-scan.
 |---|---|---|
 | GET | `/api/hr/org-chart` | Full org tree with personnel counts per unit (nested JSON) |
 | GET | `/api/hr/stats` | Aggregated HR stats (total, by unit/semat/tahsil/estekhdam/radif) |
-| GET | `/api/hr/vacancies` | Units with zero personnel |
+| GET | `/api/hr/vacancies` | Units with zero personnel — at most 100 rows, ordered by name then id; `meta.total` is the full count and may exceed `count(data)` |
 | GET | `/api/hr/personnel` | Paginated personnel list; filters: `search`, `unit_id`, `semat_id`, `tahsil_id`, `estekhdam_id`, `radif_id`, `status` |
 | GET | `/api/hr/personnel/{n_code}` | Personnel detail (403 if out of scope); `phone`/`birth_date`/`hire_date` only for `kargozini\|manage_personnel` callers |
 
@@ -482,9 +484,9 @@ Blade:
 | Service | Image | Port |
 |---|---|---|
 | PostGIS | `postgis/postgis:16-3.4` | 5432 |
-| Redis | `redis:latest` (requirepass `REDIS_PASSWORD`) | 6379 |
-| pgAdmin | `dpage/pgadmin4` | 8082 |
-| phpRedisAdmin | `erikdubbelboer/phpredisadmin` | 8083 |
+| Redis | `redis:8.12.0` (requirepass `REDIS_PASSWORD`) | 6379 |
+| pgAdmin | `dpage/pgadmin4:9.19.0` | 8082 |
+| phpRedisAdmin | `erikdubbelboer/phpredisadmin:1.28.0` | 8083 |
 
 `docker compose -f docker-compose-pgsql-.yml up -d`
 
