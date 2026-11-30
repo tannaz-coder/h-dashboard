@@ -20,10 +20,11 @@
 
 ### Token lifecycle & pruning (#1820)
 
-`POST /api/login` mints a fresh `flutter-app` token on every call and does **not** revoke the caller's previous tokens (a single-live-token policy is an open product decision; revoking on role/permission change is #1823). The 24-hour lifetime is enforced by the **guard** off `created_at`, not by `expires_at`: `createToken()` is called without the third argument, so every token this app mints has `expires_at = NULL`.
+`POST /api/login` mints a fresh `flutter-app` token on every call and keeps at most `SANCTUM_MAX_TOKENS_PER_USER` (default `10`) live tokens per user: mint and prune run in one transaction, and the prune deletes the user's oldest rows by `id` beyond that cap, so the token just returned is never the one deleted (#1837). A single-live-token policy is still an open product decision — set the env var to `1` to opt in without a code change. The 24-hour lifetime is enforced by the **guard** off `created_at`, not by `expires_at`: `createToken()` is called without the third argument, so every token this app mints has `expires_at = NULL`.
 
 - `sanctum:prune-expired` runs daily at 05:30 (between `imports:prune-sheets` 05:15 and `reports:generate-daily` 06:00) with Sanctum's default 24-hour grace, so a row is deleted once `expires_at` is more than 24h past **or** `created_at` is more than `expiration + 24h` old — 48 hours with the default `SANCTUM_TOKEN_EXPIRATION=1440`.
 - Password change deletes **all** of the user's tokens (#678/#1030); logout deletes only the caller's current token (#1071). Neither path is a substitute for the prune.
+- The #1837 cap bounds the **live** set at login only. It is not a session inventory and does not change logout (#1071) or the revoke-all paths (#678/#1030/#1823).
 - `SANCTUM_TOKEN_EXPIRATION=0` disables guard expiry, and the command then skips the config-based branch with a warning (the `expires_at` branch still runs).
 
 ### Cookie-authenticated `/api/*` calls from the web UI (#1399, #1532)
@@ -81,12 +82,13 @@ Sanctum middleware semantics: **`ability:a,b` = ANY one of them**, **`abilities:
 
 `App\Http\Middleware\SecurityHeaders` is appended to the **`web` middleware group** in
 `bootstrap/app.php` (after the default stack; only `RequestId` sits inside it). Coverage is
-therefore a property of that group and of the middleware's position in it — four distinct layers:
+therefore a property of that group and of the middleware's position in it — five distinct layers:
 
 | What the client requested | Layer | Headers present |
 |---|---|---|
 | A web response that enters the group — `GET /login` 200, and controller errors such as `abort(404)` or a thrown 500 (rendered inside the pipeline, so the rendered response unwinds back out through the middleware) | app — `SecurityHeaders` | **all six**: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Content-Security-Policy` (enforcing) or `Content-Security-Policy-Report-Only` (default), `Reporting-Endpoints: csp-endpoint="/csp-report"`, `Strict-Transport-Security: max-age=31536000; includeSubDomains` |
-| A response produced **before** the middleware runs — the auth `302 → /login`, a CSRF `419`, a router-level `404`/`405`, and `GET /up` 200 | app — `web` group ordering; `/up` is outside the group | **none of the six** |
+| A response rendered **before** `SecurityHeaders` runs — the auth `302 → /login`, an `AuthenticateSession` invalidation, a CSRF `419`, a `429`, a router-level `404`/`405`, and a `500` raised in an earlier pipe or during bootstrap | app — `SecurityHeaders` never ran, so `$exceptions->respond()` in `bootstrap/app.php` applies the same six headers with a **fresh** nonce (#2006) | **all six**. The nonce matches no tag: Laravel's default error page inlines two `<style>` blocks without one, so under `CSP_ENFORCING=true` the error page renders unstyled (report-only, the default, is unaffected) |
+| `GET /up` 200 | outside the `web` group **and** outside the exception path | **none of the six** |
 | `/api/*` | app — `api` group, where `SecurityHeaders` is **not** registered | `X-Request-Id` only (#1068). Deliberate exception: `GET /api/tickets/{ticket}/attachments/{attachment}` sets `Cache-Control: private, no-store, max-age=0`, `X-Content-Type-Options: nosniff` and `X-Frame-Options: DENY` itself (`TicketAttachmentController::DOWNLOAD_HEADERS`) — the inline jpg/jpeg/png/pdf attachment is the only browser-rendered document on the API, so XFO is the one header that does real work there |
 | Static assets — `/build/assets`, and the regex locations `/js`, `/css`, `/icons`, `/fonts` | **nginx** | `X-Content-Type-Options: nosniff` via `add_header` in `install-guid.md` (§ static assets, ~lines 262–291); repeated per location because `add_header` does not inherit, and pinned by `InstallGuideNginxConfigTest`. **No `X-Frame-Options`** (#1571): assets are never framing targets, and nginx `add_header` appends rather than replaces, so a value here would ship beside the middleware's `DENY` as a duplicate — the single `X-Frame-Options` a browser sees on web responses comes from the app |
 
@@ -99,9 +101,12 @@ nonce: `'unsafe-inline'` is gone from `script-src`/`style-src`; `'unsafe-eval'` 
 
 > **Do not add `X-XSS-Protection`** — replaced by CSP. The old header is removed.
 
-> **The old "all responses" claim was wrong twice over:** the `web` group does not cover
-> responses generated before `SecurityHeaders` runs, and `/api/*` never runs it at all. Layer
-> nginx on top and the header set also differs per location.
+> **The old "all responses" claim was wrong twice over:** the `web` group did not cover
+> responses generated before `SecurityHeaders` runs, and `/api/*` never runs it at all. #2006
+> closed the exception half — the exception renderer now applies the same six headers to the
+> auth 302, a CSRF 419, a 429, a router-level 404/405, and a 500 raised before the `web` group
+> or at bootstrap. What remains uncovered: `GET /up`, `/api/*`, static assets (nginx), and any
+> non-exception response produced outside the `web` group.
 
 ### CSP violation reporting (issue #742)
 

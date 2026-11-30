@@ -113,12 +113,19 @@ new class extends Component
     #[Computed]
     public function tickets()
     {
-        // #906: `deleted_at` is selected on purpose — `ActorLabel` tells a
-        // soft-deleted creator («کاربر غیرفعال») from a genuinely ownerless
-        // ticket («سیستم»), and `trashed()` reads that column. Without the
-        // soft-deleted rows in the result both cases resolve to `null` and are
-        // indistinguishable.
-        $query = Ticket::with(['user' => fn ($q) => \App\Support\ActorLabel::eagerLoadActor($q), 'unit:id,name']);
+        // #906: the soft-delete distinction rides on the `user` relation —
+        // `ActorLabel::eagerLoadActor()` selects `users.deleted_at` and keeps
+        // trashed users via `withoutGlobalScope(SoftDeletingScope::class)`, so a
+        // soft-deleted creator renders «کاربر غیرفعال» and a genuinely ownerless
+        // ticket renders «سیستم». `tickets` has NO soft deletes — do not add
+        // `deleted_at` to the select below.
+        //
+        // #1843: the list renders no `content`; select only what the table reads.
+        // `user_id` / `unit_id` are mandatory: the eager loads match on them and a
+        // missing FK silently nulls the relation (#1751).
+        $query = Ticket::query()
+            ->with(['user' => fn ($q) => \App\Support\ActorLabel::eagerLoadActor($q), 'unit:id,name'])
+            ->select(['id', 'ticket_code', 'subject', 'status', 'priority', 'user_id', 'unit_id']);
 
         $this->applyInboxFilters($query);
 
@@ -541,31 +548,27 @@ new class extends Component
 
                 \App\Models\ActivityLog::query()->insert($activityLogRows);
 
-                $completedTaskIds = $taskIdMap->filter()->unique();
+                $completedTaskIds = $taskIdMap->filter()->unique()->values();
 
                 // Plan 005: Auto-complete parent tasks where all child tickets are completed
                 // #1728: the sibling check uses the shared OPEN predicate, so a
                 // rejected (terminal) sibling no longer blocks completion.
                 //
+                // #1990: the decision (and its parent-row lock) is the service's
+                // `completableTaskIds()`, shared with the single-ticket
+                // transition. Invariant: a todo with zero open tickets has NO row
+                // in the grouped count — a missing key means "all closed", never
+                // "unknown". Do not rewrite this as a LEFT JOIN against todos
+                // without preserving that, or a partially-completed todo gets
+                // marked done.
+                //
                 // One grouped count + one mass update (was: one count + one update
-                // per linked todo, inside this transaction). Invariant: a todo with
-                // zero open tickets has NO row in $openCounts — a missing key means
-                // "all closed", never "unknown". Do not rewrite this as a LEFT JOIN
-                // against todos without preserving that, or a partially-completed
-                // todo gets marked done.
-                $openCounts = Ticket::query()
-                    ->whereIn('task_id', $completedTaskIds->all())
-                    ->open()
-                    ->selectRaw('task_id, count(*) as open_count')
-                    ->groupBy('task_id')
-                    ->pluck('open_count', 'task_id');
+                // per linked todo, inside this transaction) — #1831.
+                $doneTaskIds = app(\App\Services\TicketTransitionService::class)
+                    ->completableTaskIds($completedTaskIds->all());
 
-                $doneTaskIds = $completedTaskIds
-                    ->reject(fn ($taskId) => $openCounts->has($taskId))
-                    ->values();
-
-                if ($doneTaskIds->isNotEmpty()) {
-                    Todo::query()->whereIn('id', $doneTaskIds->all())->update(['is_completed' => true]);
+                if ($doneTaskIds !== []) {
+                    Todo::query()->whereIn('id', $doneTaskIds)->update(['is_completed' => true]);
 
                     // #1934: the mass update bypasses `Todo::updated` — bump
                     // `report_todos` manually. `dashboard` was already bumped at

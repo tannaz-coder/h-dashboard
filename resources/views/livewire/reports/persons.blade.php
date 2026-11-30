@@ -5,8 +5,8 @@ use Livewire\Component;
 use Livewire\WithPagination;
 use App\Models\Person;
 use App\Services\AccessService;
+use App\Support\JalaliDateFormatter;
 use Carbon\Carbon;
-use Morilog\Jalali\Jalalian;
 
 return new class extends Component
 {
@@ -44,8 +44,8 @@ return new class extends Component
 
     public function mount(): void
     {
-        $this->dateFrom = Jalalian::fromCarbon(now()->subYears(1))->format('Y/m/d');
-        $this->dateTo = Jalalian::fromCarbon(now())->format('Y/m/d');
+        $this->dateFrom = JalaliDateFormatter::format(Carbon::now()->subYears(1));
+        $this->dateTo = JalaliDateFormatter::format(Carbon::now());
         $this->tahsils = \App\Models\Tahsil::all();
         $this->semats = \App\Models\Semat::all();
         $this->estekhdams = \App\Models\Estekhdam::all();
@@ -172,14 +172,17 @@ return new class extends Component
                     ->pluck('count', 'estekhdam_name')
                     ->toArray();
 
-                $byUnit = Person::selectRaw('COALESCE(units.name, ?) as unit_name, COUNT(*) as count', ['نامشخص'])
+                $byUnit = Person::selectRaw("COALESCE(units.name || ' (' || units.id::text || ')', ?) as unit_label, COUNT(*) as count", ['نامشخص'])
                     ->leftJoin('units', 'persons.u_id', '=', 'units.id')
                     ->whereIn('persons.u_id', $accessibleIds)
                     ->when($this->selectedTahsilId, fn($q) => $q->where('persons.t_id', $this->selectedTahsilId))
                     ->when($this->selectedSematId, fn($q) => $q->where('persons.s_id', $this->selectedSematId))
                     ->when($this->selectedEstekhdamId, fn($q) => $q->where('persons.e_id', $this->selectedEstekhdamId))
-                    ->groupBy('unit_name')
-                    ->pluck('count', 'unit_name')
+                    // #1922 — the unit id keeps same-named units in separate
+                    // buckets; group by the alias (Postgres cannot infer the
+                    // functional dependency through the join).
+                    ->groupBy('unit_label')
+                    ->pluck('count', 'unit_label')
                     ->toArray();
 
                 return [
@@ -198,6 +201,10 @@ return new class extends Component
                 'semat' => $this->selectedSematId,
                 'estekhdam' => $this->selectedEstekhdamId,
                 'hierarchy' => $cache->getVersion('unit_hierarchy'),
+                // #1922 — `byUnit` is keyed by "name (id)" now, not the bare
+                // name; nothing bumps the version on deploy, so the key changes
+                // to keep a pre-fix payload out of the 10-minute TTL.
+                'by_unit_key' => 'name-id',
             ],
         );
 

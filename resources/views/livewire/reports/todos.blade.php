@@ -3,12 +3,12 @@
 use App\Models\Todo;
 use App\Services\AccessService;
 use App\Services\DailySeries;
+use App\Support\JalaliDateFormatter;
 use App\Support\JalaliDateRange;
 use App\Traits\ClampsPageSize;
 use Carbon\Carbon;
 use Livewire\Component;
 use Livewire\WithPagination;
-use Morilog\Jalali\Jalalian;
 
 return new class extends Component
 {
@@ -40,8 +40,8 @@ return new class extends Component
 
     public function mount(): void
     {
-        $this->dateFrom = Jalalian::fromCarbon(now()->subDays(30))->format('Y/m/d');
-        $this->dateTo = Jalalian::fromCarbon(now()->addDays(30))->format('Y/m/d');
+        $this->dateFrom = JalaliDateFormatter::format(now()->subDays(30));
+        $this->dateTo = JalaliDateFormatter::format(now()->addDays(30));
 
         $this->emptyScope = app(AccessService::class)->accessibleUnitIds() === [];
     }
@@ -116,8 +116,8 @@ return new class extends Component
                 'id' => $t->id,
                 'title' => $t->title,
                 'unit' => $t->unit?->name ?? '—',
-                'start' => $t->start_at ? Jalalian::fromCarbon(Carbon::parse($t->start_at))->format('Y/m/d') : '—',
-                'end' => $t->end_at ? Jalalian::fromCarbon(Carbon::parse($t->end_at))->format('Y/m/d') : '—',
+                'start' => JalaliDateFormatter::format($t->start_at ? Carbon::parse($t->start_at) : null),
+                'end' => JalaliDateFormatter::format($t->end_at ? Carbon::parse($t->end_at) : null),
                 'completed' => $t->is_completed,
                 'is_overdue' => ! $t->is_completed && $t->end_at && $t->end_at < $now,
             ])
@@ -192,9 +192,13 @@ return new class extends Component
                 // already part of the clone; no second predicate is needed here.
                 $byUnit = (clone $query)
                     ->leftJoin('units', 'todos.unit_id', '=', 'units.id')
-                    ->selectRaw('COALESCE(units.name, ?) as unit_name, COUNT(*) as count', ['نامشخص'])
-                    ->groupBy('unit_name')
-                    ->pluck('count', 'unit_name')
+                    // #1922 — the unit id keeps same-named units in separate
+                    // buckets; a bare-name key silently merged them. Group by
+                    // the alias: Postgres does not infer functional dependency
+                    // through the join, so `groupBy('unit_id')` would error.
+                    ->selectRaw("COALESCE(units.name || ' (' || units.id::text || ')', ?) as unit_label, COUNT(*) as count", ['نامشخص'])
+                    ->groupBy('unit_label')
+                    ->pluck('count', 'unit_label')
                     ->toArray();
 
                 // Issue #736: materialise every day in the chosen range, zeros
@@ -205,7 +209,7 @@ return new class extends Component
                 $byDay = $range
                     ? array_map(
                         fn (array $row) => [
-                            'day' => Jalalian::fromCarbon(Carbon::parse($row['day']))->format('Y/m/d'),
+                            'day' => JalaliDateFormatter::format(Carbon::parse($row['day'])),
                             'count' => $row['count'],
                         ],
                         DailySeries::between($range[0], $range[1])->counts(clone $query, 'start_at')
@@ -243,6 +247,10 @@ return new class extends Component
                 // #1872 — null-unit todos are per-user, so the cached aggregate
                 // must not be shared across users with the same unit scope.
                 'uid' => auth()->id(),
+                // #1922 — `byUnit` is keyed by "name (id)" now, not the bare
+                // name; nothing bumps the version on deploy, so the key changes
+                // to keep a pre-fix payload out of the 10-minute TTL.
+                'by_unit_key' => 'name-id',
             ],
         );
 

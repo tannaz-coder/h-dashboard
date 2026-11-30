@@ -4,12 +4,12 @@ use App\Models\Ticket;
 use App\Models\Todo;
 use App\Services\AccessService;
 use App\Services\CacheInvalidationServiceInterface;
+use App\Support\JalaliDateFormatter;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Auth;
 use Livewire\Attributes\Locked;
 use Livewire\Component;
 use Mary\Traits\Toast;
-use Morilog\Jalali\Jalalian;
 
 return new class extends Component
 {
@@ -180,8 +180,20 @@ return new class extends Component
                 $ticketQuery->where('created_at', '<=', $this->calendarEnd);
             }
 
+            // #1839: the unfiltered (or half-open) path has no date bound at
+            // all. This is defense-in-depth against fabricated calls — mount()
+            // seeds a month window and the only JS caller always sends one.
+            // `orderBy` keeps the capped rows deterministic (both columns are
+            // indexed); the windowed path is untouched.
+            if (! $this->calendarStart || ! $this->calendarEnd) {
+                $todoQuery->orderBy('start_at')->take(500);
+                $ticketQuery->orderBy('created_at')->take(500);
+            }
+
             // وظایف
             $todoEvents = $todoQuery
+                // #1839: only the mapped columns; unit_id/user_id are WHERE-only.
+                ->select(['id', 'title', 'start_at', 'end_at', 'is_completed'])
                 ->get()
                 ->map(function ($todo) {
                     return [
@@ -200,6 +212,10 @@ return new class extends Component
 
             // تیکت‌ها
             $ticketEvents = $ticketQuery
+                // #1839: only the mapped columns; `content` (TEXT up to 20000)
+                // is never read. `created_at` feeds `start`; `task_id` matches
+                // the eager load above.
+                ->select(['id', 'subject', 'ticket_code', 'status', 'priority', 'task_id', 'created_at'])
                 ->get()
                 ->map(function ($ticket) {
                     $priorityColors = ['urgent' => '#ef4444', 'normal' => '#f59e0b', 'low' => '#6b7280'];
@@ -276,11 +292,11 @@ return new class extends Component
         $this->end_at = $end;
 
         if ($startCarbon) {
-            $this->start_date_picker = Jalalian::fromCarbon($startCarbon)->format('Y/m/d');
+            $this->start_date_picker = JalaliDateFormatter::format($startCarbon);
             $this->start_time_picker = $startCarbon->format('H:i');
         }
         if ($endCarbon) {
-            $this->end_date_picker = Jalalian::fromCarbon($endCarbon)->format('Y/m/d');
+            $this->end_date_picker = JalaliDateFormatter::format($endCarbon);
             $this->end_time_picker = $endCarbon->format('H:i');
         }
 
@@ -360,12 +376,12 @@ return new class extends Component
 
         if ($todo->start_at) {
             $carbon = Carbon::parse($todo->start_at);
-            $this->start_date_picker = Jalalian::fromCarbon($carbon)->format('Y/m/d');
+            $this->start_date_picker = JalaliDateFormatter::format($carbon);
             $this->start_time_picker = $carbon->format('H:i');
         }
         if ($todo->end_at) {
             $carbon = Carbon::parse($todo->end_at);
-            $this->end_date_picker = Jalalian::fromCarbon($carbon)->format('Y/m/d');
+            $this->end_date_picker = JalaliDateFormatter::format($carbon);
             $this->end_time_picker = $carbon->format('H:i');
         }
 

@@ -20,7 +20,7 @@ Scheduled tasks are registered in `bootstrap/app.php` via `->withSchedule(...)` 
 | `reports:generate-daily` | daily 06:00 | `GenerateDailyReports` | Builds `daily_reports` rows per unit, org-wide (no actor at 06:00 — see #836) |
 | `SyncZabbixJob` (**queued job**, not a command) | every 5 min | `App\Jobs\SyncZabbixJob` | Pulls Zabbix interface traffic, caches `zabbix_traffic_data` for 5 min |
 
-> `zabbix:sync` (`SyncZabbix`) still exists as a **manual** command but is **no longer scheduled** (plan 018, 2026-09-24): the schedule dispatches `SyncZabbixJob` with `->withoutOverlapping()`, so a slow Zabbix API can never block the scheduler. The job has `timeout = 30`, `tries = 2`, a `failed()` logger for queue-level failures, records a failure row when a fetch returns a failed result as well as when item IDs are unset, and skips itself when `services.zabbix.out_item_id`/`in_item_id` are unset.
+> `zabbix:sync` (`SyncZabbix`) still exists as a **manual** command but is **no longer scheduled** (plan 018, 2026-09-24): the schedule dispatches `SyncZabbixJob` with `->withoutOverlapping()`, so a slow Zabbix API can never block the scheduler. The job has `timeout = 30`, `tries = 2`, a `failed()` logger for queue-level failures, records a failure row when a fetch returns a failed result as well as when item IDs are unset, and skips itself when `services.zabbix.out_item_id`/`in_item_id` are unset. A **manual** run now has the same effect as the job (#1935): it writes the shared `zabbix_traffic_data` cache entry for `SyncZabbixJob::CACHE_TTL_MINUTES` (5 min) and records a `zabbix_sync_logs` row on all four paths (unconfigured, out failure, in failure, success), so the dashboard banner reflects a manual sync too.
 
 **Implemented-command details (was placeholder before 2026-08-29):**
 
@@ -163,7 +163,7 @@ Unified field-level audit trail (merged with the old `/history` system; `hardwar
 | POST | `.../comments` | Create comment (`body` required, `parent_id` for replies, max depth 3) |
 | GET | `.../comments/{comment}` | Show comment with children + reactions |
 | PUT/PATCH | `.../comments/{comment}` | Update (author only, within 15 min) |
-| DELETE | `.../comments/{comment}` | Soft delete (author or admin/`manage_tickets`) |
+| DELETE | `.../comments/{comment}` | Soft delete (author or admin/`manage_unit_tickets`); replies are soft-deleted with the parent |
 | POST | `.../comments/{comment}/react` | Add reaction (`+1,-1,heart,tada,rocket,eyes`; idempotent) |
 | DELETE | `.../comments/{comment}/react` | Remove reaction |
 | GET | `.../comments/{comment}/reactions` | List reactions grouped with counts + users |
@@ -444,8 +444,8 @@ Blade:
 
 ### Third-party JS libraries (loaded in app layout)
 
-- **Leaflet** — `leaflet.js`, `leaflet.draw.js`, `leaflet-routing-machine.min.js`, `leaflet.geometryutil.js`
-- **Highcharts** — `highcharts.js`, `treemap.js`, `treegraph.js`, `exporting.js`
+- **Leaflet** — `leaflet.js`, `leaflet.draw.js`, `leaflet-routing-machine.min.js`
+- **Highcharts** — `highcharts.js`, `accessibility.js`
 - **FullCalendar** — `full-calendar.min.js` (RTL/Farsi locale)
 - **Jalali datepicker** — `jalalidatepicker.min.js` (`data-jdp` attribute)
 - **SweetAlert2** — via `Livewire.on('swal', ...)`
@@ -503,8 +503,6 @@ DB_DATABASE=h_dashboard
 DB_USERNAME=...
 DB_PASSWORD=...
 DB_ROOT_PASSWORD=...       # docker postgres superuser
-DB_DEFAULT_EMAIL=...       # seeded admin email
-DB_DEFAULT_PASSWORD=...    # seeded admin password
 
 CACHE_STORE=redis
 SESSION_DRIVER=redis
@@ -570,7 +568,7 @@ psql -h 127.0.0.1 -U h_dashboard -d h_dashboard -c \
 Since 2026-08-24 `phpunit.xml` forces `CACHE_STORE=array` + `SESSION_DRIVER=array` + `QUEUE_CONNECTION=sync` (`force="true"`), so the suite never connects to Redis — the docker Redis password is irrelevant. ⚠️ Laravel 13's `config/cache.php` reads **`CACHE_STORE`**, not the legacy `CACHE_DRIVER` — setting only `CACHE_DRIVER=array` leaves cache on redis and causes `NOAUTH`/`WRONGPASS` failures.
 
 #### 4. Clear cached config/routes BEFORE running (critical!)
-`.env.testing` ships `DB_CONNECTION=mysql` and an `APP_KEY` that is **blank in git** (#953) — a local `composer test` fills it in via `scripts/ensure-test-app-key.php` the first time, so it differs from `.env`'s. If `bootstrap/cache/config.php` or the route cache (`bootstrap/cache/routes-v7.php`) exists, they override `phpunit.xml` → `mysql` connection refused, or a **mismatched Livewire endpoint hash → 404 on every `->set()`/`->call()`** (symptom: every mutation test fails, "table is empty", nothing persists). Observed 2026-08-26: a stale `routes-v7.php` built from `.env`'s APP_KEY caused **exactly 75 failures** across every Livewire-mutation test — `config:clear` alone does NOT remove `routes-v7.php`, you must also run `route:clear`.
+`.env.testing` ships `DB_CONNECTION=pgsql` and `phpunit.xml` pins the same (PostgreSQL on `127.0.0.1:5432`), plus an `APP_KEY` that is **blank in git** (#953) — a local `composer test` fills it in via `scripts/ensure-test-app-key.php` the first time, so it differs from `.env`'s. If `bootstrap/cache/config.php` or the route cache (`bootstrap/cache/routes-v7.php`) exists, they override `phpunit.xml` → the suite runs against whatever `DB_*` the cache was built from (a missing `h_dashboard_test`, or `pgsql` connection refused on `:5432`), or a **mismatched Livewire endpoint hash → 404 on every `->set()`/`->call()`** (symptom: every mutation test fails, "table is empty", nothing persists). Observed 2026-08-26: a stale `routes-v7.php` built from `.env`'s APP_KEY caused **exactly 75 failures** across every Livewire-mutation test — `config:clear` alone does NOT remove `routes-v7.php`, you must also run `route:clear`.
 ```bash
 php artisan config:clear      # must be clear so phpunit.xml can override DB_* 
 php artisan route:clear       # removes routes-v7.php — fixes the Livewire endpoint-hash mismatch
@@ -596,7 +594,7 @@ php artisan config:clear && php artisan route:clear && XDEBUG_MODE=off php artis
 |---|---|---|
 | `php artisan test` / `vendor/bin/pest` exits **silently**: only the "No code coverage driver available" WARN, zero tests executed, exit 1 | A `<coverage><report>` block in `phpunit.xml` makes PHPUnit 12 treat every serial run as a coverage request; with no pcov/xdebug installed it aborts before executing anything. Parallel (`--parallel`) survives because paratest handles reporting differently | Keep `<coverage>` out of `phpunit.xml`; pass coverage flags on the CLI instead (CI already does). Do NOT re-add the block "for CI's sake" — CI passes its own flags |
 | `NOAUTH`/`WRONGPASS` on Redis | cache still on redis — only `CACHE_DRIVER` was set, or a shell-exported var overrode phpunit env (`force="true"` guards against this) | Step 3 + `php artisan config:clear` |
-| Connection refused (mysql … 3306) | config cache from `.env.testing` wins over phpunit.xml | `php artisan config:clear` |
+| Connection refused (pgsql … 5432) | config cache from `.env`/`.env.testing` wins over phpunit.xml, or the PostGIS container is down | `php artisan config:clear` (and `docker compose -f docker-compose-pgsql-.yml up -d`) |
 | `404` on every `->set()`/`->call()`, mutations don't persist (~75 failures) | Livewire endpoint hash mismatch (stale `routes-v7.php` built from wrong `APP_KEY`) | `php artisan config:clear && php artisan route:clear`, or just use `composer test`; don't `optimize`/`route:cache` with local env |
 | HTTP 500 on date-compare validation (`after_or_equal:…`): `Failed to parse time string (start_at) … timezone could not be found` + `Cannot create dynamic property DateMalformedStringException::$xdebug_message` | Xdebug `develop` mode decorates the *expected* parse exception with `$xdebug_message`; PHP 8.3 raises `Error` which escapes Laravel's `catch (Exception)` | Run tests as `XDEBUG_MODE=off php artisan test` (`composer test` does this) |
 | postgres/secret/h_dashboard_test auth fail | test DB/role missing | Step 2 |
@@ -652,7 +650,7 @@ PHP-only: read the gates before assuming a red CI check does not block a merge
 
 - **`lint`** — `vendor/bin/pint --test` plus the tracked-`APP_KEY` guard (`php scripts/check-app-key-leak.php`).
 - **`test`** — PHP 8.5, PostGIS + Redis containers, rewrites `.env.testing` to match containers (`postgres/secret/h_dashboard_test`, **`CACHE_STORE=array`**), `key:generate --env=testing`, `migrate --env=testing`, clears config/routes/views, then `./vendor/bin/pest --parallel --coverage --min=80 --coverage-clover=coverage.xml` → Codecov, followed by two assertions that the suite really ran (a non-zero `Tests:` summary and no test file reporting zero tests).
-- **`mutation`** — `--covered-only`, `--min=41`, Composer-only (no Node/Vite build), runs on every PR; the score threshold makes it blocking since #1502, while still running in parallel with E2E. `timeout-minutes: 45` is a cap, not the expected duration (~30 min typical).
+- **Mutation Testing** — three `--ignore` shards of `app/` (HTTP, Domain, Support; job keys in the canonical table at `docs/agents/testing.md`), each `--covered-only`, `--min=41`, Composer-only (no Node/Vite build), running on every PR; the score threshold makes them blocking since #1502, while still running in parallel with each other and with E2E. `timeout-minutes: 45` per shard is a cap, not the expected duration.
 
 ### Storage Permissions (gotcha)
 

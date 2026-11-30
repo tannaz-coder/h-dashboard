@@ -17,6 +17,8 @@
 
 > **Do not call `ZabbixService` directly from a controller, queued job or console command.** Depend on `ZabbixClient`; that is the boundary that keeps failures as values.
 
+> **Guard every `result` read.** Any `ZabbixService` method reading `$response['result']` must guard it with `isset()` **and** `is_array()` — never `empty()`, so a valid empty `[]` still returns all-nulls; a malformed 200 envelope (neither `result` nor `error`) then throws a controlled `unexpected response` exception, which `ServiceZabbixClient::from()` classifies as `invalid_response` (#1845).
+
 ### Zabbix sync observability (issue #740)
 
 `zabbix_sync_logs` — one row per `SyncZabbixJob` run (`2026_09_30_000002_create_zabbix_sync_logs_table.php`), model `App\Models\ZabbixSyncLog`.
@@ -25,6 +27,7 @@
 - A failed traffic result is recorded by `handle()`'s branch (one row, no retry — the next 5-minute scheduler tick is the retry). `failed()` now covers **queue-level failures only** (worker timeout / a non-transport exception exhausting `tries`) and also calls `report($exception)`, so a dead log channel still records it. Concurrent workers can append two rows for the same outage, which is harmless because nothing derives a value from the rows.
 - **The unconfigured-skip is now a recorded failure**, not a silent warning: missing `services.zabbix.out_item_id`/`in_item_id` writes a failure row (previously a misconfigured deployment stayed silently broken for weeks).
 - Dashboard banner: `getZabbixSyncStatusProperty()` on `/dashboard` reads the **latest row only** and renders `ok` / `stale` (old) / `failing` (last run failed), showing «نمایش از کش قدیمی» when the traffic cache outlived the last good sync.
+- The manual `zabbix:sync` command writes through the same `SyncZabbixJob::CACHE_KEY`/`CACHE_TTL_MINUTES` and the same `ZabbixSyncLog::recordSuccess()`/`recordFailure()` methods, so a manual run updates both the traffic cache and the dashboard banner (#1935).
 
 ### Zabbix connection test is real (issue #713)
 

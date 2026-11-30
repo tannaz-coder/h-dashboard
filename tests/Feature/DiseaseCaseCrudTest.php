@@ -124,6 +124,9 @@ function dc_form(Patient $patient, Disease $disease, array $fields = [])
 {
     return Livewire::test('disease.create')
         ->set('kodMelli', $patient->kod_melli)
+        // The lookup is scoped (#1919) and these fixtures carry no case, so the
+        // selection is set explicitly: these tests are about `save()`, not preview.
+        ->set('patientId', $patient->id)
         ->set('diseaseId', $disease->id)
         ->set('diagnosedAt', '1404/07/05')
         ->set('fields', $fields);
@@ -401,7 +404,7 @@ test('an invalid national code is rejected before a patient row exists', functio
     $this->assertDatabaseCount('patients', 0);
 });
 
-test('a duplicate national code names the existing patient and creates no second row', function () {
+test('a duplicate national code never names the existing patient and creates no second row', function () {
     $existing = dc_patient(['kod_melli' => '0499370899']);
 
     $component = Livewire::test('disease.create')
@@ -417,7 +420,10 @@ test('a duplicate national code names the existing patient and creates no second
     ])
         ->call('createPatient')
         ->assertHasErrors('newPatient.kod_melli')
-        ->assertSee($existing->fullName());
+        // #1919: the write must still fail on the global unique key, but the
+        // message may not leak the holder's identity.
+        ->assertDontSee($existing->fullName())
+        ->assertSee('این کد ملی قبلاً ثبت شده است.');
 
     $this->assertDatabaseCount('patients', 1);
 });
@@ -489,10 +495,98 @@ test('a patient created from the case form without a county is stored with null'
 
 test('persian digits in the national code find the latin patient', function () {
     $patient = dc_patient(['kod_melli' => '0013542419']);
+    // #1919: the lookup is scoped, so the patient needs a visible case.
+    dc_case($this->actorUnit, ['patient_id' => $patient->id]);
 
     Livewire::test('disease.create')
         ->set('kodMelli', '۰۰۱۳۵۴۲۴۱۹')
         ->assertSet('patientId', $patient->id);
+});
+
+// ── #1919: the national code is not an identity oracle ────────────────────
+
+test('a patient whose only case is outside the actor scope is not previewed', function () {
+    $otherUnit = Unit::factory()->create();
+    $hidden = dc_patient(['kod_melli' => '0013542419']);
+    dc_case($otherUnit, ['patient_id' => $hidden->id]);
+
+    Livewire::test('disease.create')
+        ->set('kodMelli', '0013542419')
+        ->assertSet('patientId', null)
+        ->assertSet('patientPreview', null)
+        ->assertSet('inlinePatient', true)
+        ->assertDontSee($hidden->fullName());
+});
+
+test('a patient with a case in the actor scope is previewed by national code', function () {
+    $patient = dc_patient([
+        'kod_melli' => '0013542419',
+        'first_name' => 'زهرا',
+        'last_name' => 'آقایی',
+    ]);
+    dc_case($this->actorUnit, ['patient_id' => $patient->id]);
+
+    Livewire::test('disease.create')
+        ->set('kodMelli', '0013542419')
+        ->assertSet('patientId', $patient->id)
+        ->assertSet('inlinePatient', false)
+        ->assertSee($patient->fullName())
+        ->assertSee('0013542419');
+});
+
+test('an empty scope previews no patient even when a case exists in the former unit', function () {
+    $patient = dc_patient(['kod_melli' => '0013542419']);
+    dc_case($this->actorUnit, ['patient_id' => $patient->id]);
+
+    $this->actor->units()->detach();
+    Session::forget('current_unit_id');
+    app(AccessService::class)->clearCache($this->actor);
+
+    Livewire::test('disease.create')
+        ->set('kodMelli', '0013542419')
+        ->assertSet('patientId', null)
+        ->assertSet('patientPreview', null)
+        ->assertSet('inlinePatient', true);
+});
+
+test('an invisible patient and an unknown code leave exactly the same state', function () {
+    $otherUnit = Unit::factory()->create();
+    $hidden = dc_patient(['kod_melli' => '0013542419']);
+    dc_case($otherUnit, ['patient_id' => $hidden->id]);
+
+    $invisible = Livewire::test('disease.create')->set('kodMelli', '0013542419');
+    $unknown = Livewire::test('disease.create')->set('kodMelli', '0056789012');
+
+    foreach (['patientId', 'patientPreview', 'inlinePatient'] as $property) {
+        expect($invisible->get($property))->toBe($unknown->get($property));
+    }
+});
+
+test('inline create with a hidden patient national code never names that patient', function () {
+    $otherUnit = Unit::factory()->create();
+    $hidden = dc_patient([
+        'kod_melli' => '0499370899',
+        'first_name' => 'پنهان',
+        'last_name' => 'کاربر',
+    ]);
+    dc_case($otherUnit, ['patient_id' => $hidden->id]);
+
+    Livewire::test('disease.create')
+        ->set('kodMelli', '0013542419')
+        ->assertSet('inlinePatient', true)
+        ->set('newPatient', [
+            'kod_melli' => '0499370899',
+            'first_name' => 'دیگر',
+            'last_name' => 'نفر',
+            'birth_date_jalali' => '',
+            'gender' => 'male',
+        ])
+        ->call('createPatient')
+        ->assertHasErrors('newPatient.kod_melli')
+        ->assertDontSee($hidden->fullName())
+        ->assertSee('این کد ملی قبلاً ثبت شده است.');
+
+    $this->assertDatabaseCount('patients', 1);
 });
 
 test('phase two smoke: a disease and field created from the manage UI are usable on the case form', function () {
@@ -682,6 +776,85 @@ test('the index paginates by perPage, clamps it, and a filter change resets the 
     expect($component->instance()->cases()->count())->toBe(1);
 });
 
+test('the index projects exactly the columns it renders and never hydrates the jsonb fields payload', function () {
+    $disease = dc_disease('projection-disease', ['name_fa' => 'پرفشاری خون']);
+    $patient = dc_patient();
+    $subjectUnit = Unit::factory()->create([
+        'parent_id' => $this->actorUnit->id,
+        'name' => 'خانه بهداشت پروجکشن',
+    ]);
+
+    dc_case($this->actorUnit, [
+        'patient_id' => $patient->id,
+        'disease_id' => $disease->id,
+        'subject_unit_id' => $subjectUnit->id,
+        'diagnosed_at' => '2026-10-01',
+        'recorded_at' => '2026-10-03',
+        'fields' => ['sys' => 120, 'note' => 'payload-sentinel'],
+    ]);
+
+    $component = Livewire::test('disease.index');
+
+    $rows = $component->instance()->cases()->items();
+
+    expect($rows)->toHaveCount(1);
+
+    $keys = array_keys(array_values($rows)[0]->getAttributes());
+    sort($keys);
+
+    expect($keys)->toBe([
+        'diagnosed_at',
+        'disease_id',
+        'id',
+        'patient_id',
+        'recorded_at',
+        'subject_unit_id',
+        'unit_id',
+    ]);
+
+    $component
+        ->assertSee($patient->fullName())
+        ->assertSee($patient->kod_melli)
+        ->assertSee('پرفشاری خون')
+        ->assertSee(dc_jalali('2026-10-01'))
+        ->assertSee(dc_jalali('2026-10-03'))
+        ->assertSee($subjectUnit->name)
+        ->assertSee('ثبت: '.$this->actorUnit->name)
+        ->assertDontSee('payload-sentinel');
+});
+
+test('edit still loads the stored fields for a case the projected list did not hydrate', function () {
+    $disease = dc_disease('edit-projection-disease');
+    dc_required_defs($disease);
+    $patient = dc_patient();
+
+    // Newest first: with `perPage = 1` only this row is hydrated by the list.
+    $listed = dc_case($this->actorUnit, [
+        'disease_id' => $disease->id,
+        'diagnosed_at' => '2026-10-05',
+        'recorded_at' => '2026-10-05',
+        'fields' => ['sys' => 999, 'dia' => 999],
+    ]);
+
+    $target = dc_case($this->actorUnit, [
+        'patient_id' => $patient->id,
+        'disease_id' => $disease->id,
+        'diagnosed_at' => '2026-10-01',
+        'recorded_at' => '2026-10-01',
+        'fields' => ['sys' => 120, 'dia' => 80],
+    ]);
+
+    $component = Livewire::test('disease.index')->set('perPage', 1);
+
+    expect($component->instance()->cases()->pluck('id')->all())->toBe([$listed->id]);
+
+    $component
+        ->call('edit', $target->id)
+        ->assertSet('editingId', $target->id)
+        ->assertSet('fields.sys', 120)
+        ->assertSet('fields.dia', 80);
+});
+
 test('an empty unit scope renders the banner and lists nothing', function () {
     $disease = dc_disease('empty-scope-disease');
     dc_case($this->actorUnit, ['disease_id' => $disease->id]);
@@ -717,6 +890,9 @@ test('editing changes the dynamic fields and subject unit but never the recorder
         ->call('edit', $case->id)
         ->assertSet('editingId', $case->id)
         ->assertSet('diagnosedAt', dc_jalali('2026-10-01'))
+        // Byte-level oracle: the stored date must render exactly as the old
+        // inline `Jalalian::fromCarbon(...)->format('Y/m/d')` spelled it (#1840).
+        ->assertSet('diagnosedAt', Jalalian::fromCarbon($case->diagnosed_at)->format('Y/m/d'))
         ->assertSet('fields.sys', 120)
         ->set('subjectUnitId', $outside->id)
         ->call('saveEdit')
