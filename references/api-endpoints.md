@@ -28,7 +28,7 @@ Scheduled tasks are registered in `bootstrap/app.php` via `->withSchedule(...)` 
 - `maintenance:generate-due` — reads `maintenance_schedules` where `next_due_at <= now()` (or null), creates a `Ticket` (`ticket_code = 'T-'.Str::random(8)`, `status = 'created'`) on the schedule's `unit_id`, then advances `last_generated_at` and `next_due_at` by the schedule frequency.
 - `data:archive` — chunks `activity_logs` older than `--months=12` (default), copies them to `activity_log_archives` (preserving `original_created_at`/`original_updated_at`) and deletes the originals. Supports `--dry-run`. Since #1305 it holds `Cache::lock('command:data:archive', 6h)` for the whole run: the schedule's `withoutOverlapping(120)` is only read on the `Schedule::run()` path, so a manual run would otherwise race a scheduled one and archive the same rows twice. A run that cannot take the lock warns, logs, and exits 0. Emergency manual runs release it with `Cache::lock('command:data:archive', 1)->forceRelease()` — there is deliberately no `--force` flag. Since #1696 `--months` must be an integer in `1..1200`; an invalid value (including a bare `--months`, which Symfony parses as `null`) exits 1 with a usage error **before** the lock is taken and before any query.
 - `reports:generate-daily` — iterates `AccessService::allUnitIds()` (or `--unit=N`) and upserts a `daily_reports` row for today with open-ticket/open-todo counts. Supports `--dry-run`. **Org-wide by default, not actor-scoped** (#836): the 06:00 schedule runs with no authenticated user, so `accessibleUnitIds()` would be `[]` and the command would write nothing. `--unit=N` scopes a manual single-unit run.
-- `backup:create` — writes one full archive into `storage/app/private/backup/scheduled/` via `BackupService::exportAll($directory)`, then keeps the newest 14 (`BackupService::SCHEDULED_RETENTION`). Holds `Cache::lock('command:backup:create', 6h)` for the whole run so a manual run cannot race the scheduled one (a run that cannot take the lock warns, logs, and exits 0). Every attempt writes a `backup_runs` row; the second consecutive failure notifies admins once per streak via `NotificationService::send` with a dedupe key built from the streak's first failure id. Supports `--dry-run`. The 05:00 leftover sweep globs the manual directory non-recursively, so it cannot delete these archives and scheduled retention cannot delete manual ones. Retention counts only complete, readable archives (exact name shape + `ZipArchive::CHECKCONS`); staged `*.part` files are excluded from the count and swept separately once older than `LEFTOVER_GRACE_HOURS` (6h, the lock's TTL).
+- `backup:create` — writes one full archive into `storage/app/private/backup/scheduled/` via `BackupService::exportAll($directory)`, then keeps the newest 14 (`BackupService::SCHEDULED_RETENTION`). Holds `Cache::lock('command:backup:create', 6h)` for the whole run so a manual run cannot race the scheduled one (a run that cannot take the lock warns, logs, and exits 0). Every attempt writes a `backup_runs` row; the second consecutive failure notifies admins once per streak via `NotificationService::send` with a dedupe key built from the streak's first failure id. Supports `--dry-run`. The 05:00 leftover sweep globs the manual directory non-recursively, so it cannot delete these archives and scheduled retention cannot delete manual ones. Retention counts only complete, readable archives (exact name shape + `ZipArchive::CHECKCONS`); staged `*.part` files are excluded from the count and swept separately once older than `LEFTOVER_GRACE_HOURS` (6h, the lock's TTL). Since #2110 the backup page derives a read-only bookkeeping warning from the same directory (`BackupService::latestScheduledArchive()` / `scheduledArchiveCount()`): a complete archive older than the 15-minute grace that is newer than the newest `backup_runs` row means the success row was lost, and more than 14 complete archives means the prune fell behind — both are log-only failures since #2082. `recordSuccess()` also calls `report($e)` (no-op without `SENTRY_LARAVEL_DSN`).
 
 > All app-owned scheduled commands except `cache:prune-stale` accept `--dry-run` (plus `--unit` for reports) so CI/ops can preview without side effects; `sanctum:prune-expired` is Sanctum's command and takes `--hours` (default 24).
 
@@ -390,8 +390,8 @@ permission each (nested = **AND**, #1743): `role_or_permission:manage_hardware` 
 `role_or_permission:view_assigned_tickets|view_all_tickets`, the same permissions that guard the
 identical data on `/api/hardware` and `/api/tickets`. Per-route auth table:
 `docs/agents/api-auth.md` → "API Token Abilities". Results are cached 60 minutes in the `gis`
-namespace, keyed by scope hash + normalized `bbox` (4-decimal rounding) + endpoint + filters, and
-the namespace is bumped on hardware/person changes.
+namespace, keyed by scope hash + normalized `bbox` (4-decimal rounding) + endpoint + canonical
+filters, and the namespace is bumped on hardware/person changes.
 
 | Method | URL | Description |
 |---|---|---|
@@ -406,11 +406,11 @@ Parameters (validated by `app/Http/Requests/GisRequest.php`; anything else is ig
 | Param | Applies to | Notes |
 |---|---|---|
 | `bbox` | all five | `minLon,minLat,maxLon,maxLat`; malformed → **422** (#1721). Absent or empty = no viewport filter. |
-| `type` | `hardware` | Hardware `type` substring match (`LIKE %…%`) after Persian normalization. Non-string → **422** (#1811). |
-| `shutdown` | `hardware` | **Not validated.** Read straight as `$request->boolean('shutdown')` for both the filter and the cache key: `1`/`true`/`on`/`yes` → `true`, anything else → `false`; a present-but-false value filters `shutdown = false`. Validation is tracked separately (out of this doc's scope). |
-| `mark` | `hardware` | **Not validated**, same boolean cast and cache-key treatment as `shutdown`. |
-| `priority` | `tickets` | Exact `priority` equality. Non-string → **422** (#1811); an unknown string simply returns an empty collection. |
-| `status` | `tickets` | Exact `status` equality, same 422/empty-collection behaviour as `priority`. |
+| `type` | `hardware` | Hardware `type` substring match (`LIKE %…%`) after Persian normalization. The cache-key segment is that same normalised value. Non-string or longer than **255** → **422** (#1811, #2109). |
+| `shutdown` | `hardware` | `boolean` after `"true"`/`"false"` are normalised to `"1"`/`"0"`; anything else → **422** (#2080). A present-but-false value filters `shutdown = false`. |
+| `mark` | `hardware` | Same boolean rule, normalisation and cache-key treatment as `shutdown` (#2080). |
+| `priority` | `tickets` | Exact `priority` equality against `Ticket::PRIORITIES` (`low`/`normal`/`urgent`). Any other value → **422** (#2109), matching `/api/tickets`. |
+| `status` | `tickets` | Exact `status` equality against `Ticket::STATUSES`. Any other value → **422** (#2109), matching `/api/tickets`. |
 | `zoom` | `clusters` | `0..22`; out of range → **422** (#1805). Default `10` when absent; ignored by the other four. |
 
 Errors: **401** without a token; **403** for a missing ability, a missing `map|bw`, or a missing
