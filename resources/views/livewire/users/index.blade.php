@@ -209,17 +209,18 @@ return new class extends Component
     }
 
     /**
-     * Issue #1028: the person an account binds to is part of the account's
-     * inherited scope. `AccessService::accessibleUnitIds()` falls back to
-     * `$user->person?->u_id` for an account with no `current_unit_id` and no
-     * `user_units` rows, so binding to a foreign-unit person handed that
-     * whole subtree over — #849 closed the `unit_ids` path, this closes the
-     * `n_code` path. The `whereIn('u_id', …)` also fails closed when the
-     * scope is `[]` (compiles to `0 = 1` — in scope of nothing, AGENTS.md).
-     * `persons.u_id` is nullable since migration `2026_09_03_002219`, but
-     * that is no escape hatch either: a NULL `u_id` matches no `IN` list in
-     * SQL, so a person with no unit is refused too (fail-closed by `IN`
-     * semantics, not by NOT NULL).
+     * Issue #1028/#849: binding an account to a person changes what that
+     * account can reach, so the `n_code` rule only accepts a person whose
+     * unit lies inside the actor's accessible scope. Scope comes from
+     * `user_units` alone — a person's HR `u_id` is never a grant (#1830) —
+     * so binding to a foreign-unit person cannot hand over their subtree.
+     *
+     * The `whereIn('u_id', …)` fails closed when the scope is `[]` (compiles
+     * to `0 = 1` — in scope of nothing, AGENTS.md). `persons.u_id` is
+     * nullable since migration `2026_09_03_002219`, but that is no escape
+     * hatch either: a NULL `u_id` matches no `IN` list in SQL, so a person
+     * with no unit is refused too (fail-closed by `IN` semantics, not by
+     * NOT NULL).
      *
      * Pattern reference: `hardware/index.blade.php` (HardwareImport-bound
      * form) applies the same exists+scope shape on persons.
@@ -570,7 +571,26 @@ return new class extends Component
 
                 $user->roles()->sync($this->role_ids);
                 $user->syncPermissions($this->user_permissions);
+
+                // #2112: capture the memberships BEFORE the full-replace sync
+                // so a removal can be told apart from an addition.
+                $unitsBefore = $user->units()->pluck('units.id')
+                    ->map(static fn ($id): int => (int) $id)
+                    ->all();
+
                 $user->units()->sync($this->unit_ids);
+
+                // #2112: removing a membership ends every existing session of
+                // the target on its next request. The durable epoch is read by
+                // `ValidateSessionEpoch`; the remember token must go too, or
+                // the recaller cookie would mint a fresh session immediately.
+                // Adding a unit deliberately does not log the user out.
+                if (array_diff($unitsBefore, array_map('intval', $this->unit_ids)) !== []) {
+                    $user->forceFill([
+                        'session_epoch' => (int) $user->session_epoch + 1,
+                        'remember_token' => null,
+                    ])->save();
+                }
 
                 // Issue #1823: `hasRole('admin')` above already cached `roles`
                 // on this instance and `roles()->sync()` does not unset it (nor
@@ -602,6 +622,14 @@ return new class extends Component
 
             // Issue #1277: after commit — see createUser().
             app(AccessService::class)->clearCache($user);
+
+            // #2112: the bump above also matches the acting admin's own session
+            // when they removed one of their own units. #1979's rule is to keep
+            // the session running the edit alive, so carry it over; the admin's
+            // other devices (and every victim session) keep the stale epoch.
+            if ($user->is(auth()->user()) && session()->isStarted()) {
+                session(['session_epoch' => (int) $user->session_epoch]);
+            }
 
             $this->resetForm();
             $this->success($passwordChanged
