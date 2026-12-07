@@ -17,7 +17,9 @@ use App\Http\Controllers\Api\TodoController;
 use App\Http\Controllers\Api\TrafficController;
 use App\Http\Controllers\Api\UnitController;
 use App\Http\Controllers\TicketAttachmentController;
+use App\Models\Unit;
 use App\Models\User;
+use App\Support\TokenAbilities;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
@@ -48,6 +50,14 @@ Route::post('/login', function (Request $request) {
 
     $abilities = $user->getApiTokenAbilities();
 
+    // #2138: write the expiry the client is told about. This is metadata —
+    // the Sanctum guard still ANDs `created_at + expiration`, so a farther
+    // `expires_at` cannot extend a token's life. `0` means "no guard expiry"
+    // (docs/agents/api-auth.md), and `now()->addMinutes(0)` would mint a
+    // token that is already dead, so it must stay NULL in that mode.
+    $expiration = (int) config('sanctum.expiration');
+    $expiresAt = $expiration > 0 ? now()->addMinutes($expiration) : null;
+
     // #1837: bound the live-token set per user. Mint first, then prune, so the
     // token being returned can never be the one deleted.
     $cap = (int) config('sanctum.max_tokens_per_user', 10);
@@ -55,8 +65,8 @@ Route::post('/login', function (Request $request) {
         $cap = 10; // blank/non-positive env value falls back to the default, never to "no cap"
     }
 
-    $newToken = DB::transaction(function () use ($user, $abilities, $cap) {
-        $newToken = $user->createToken('flutter-app', $abilities);
+    $newToken = DB::transaction(function () use ($user, $abilities, $cap, $expiresAt) {
+        $newToken = $user->createToken('flutter-app', $abilities, $expiresAt);
 
         // Keep the new token + the newest ($cap - 1) older ones. Ordered by
         // `id`, not `created_at`: two logins in the same second share a
@@ -75,14 +85,61 @@ Route::post('/login', function (Request $request) {
         return $newToken;
     });
 
-    return response()->json(['token' => $newToken->plainTextToken]);
-})->middleware('throttle:api-login');
+    // #2137: additive — the mobile client no longer has to probe endpoints to
+    // learn which modules it may show. `/api/me` remains the refresh path.
+    // #2138: the expiry metadata the client refreshes before (both null when
+    // `SANCTUM_TOKEN_EXPIRATION=0`).
+    return response()->json([
+        'token' => $newToken->plainTextToken,
+        'abilities' => $abilities,
+        'expires_at' => $expiresAt?->toIso8601ZuluString(),
+        'expires_in' => $expiresAt ? $expiration * 60 : null,
+    ]);
+})->middleware('throttle:api-login')->name('api.login');
 
 // Authenticated routes — global rate limit: 60 req/min
 Route::middleware(['auth:sanctum', 'throttle:api-user'])->group(function () {
     Route::get('/user', function (Request $request) {
         return $request->user();
-    });
+    })->name('api.user');
+
+    // Self-scoped capabilities (#2137). No ability, like `/user` and `/logout`:
+    // it describes the caller, never a resource. The Flutter client needs the
+    // token's abilities (Sanctum tokens are opaque) to decide which modules to
+    // show. Only `abilities` is exposed — raw roles/permissions would add
+    // exposure and drift without improving the client's gating decision.
+    Route::get('/me', function (Request $request) {
+        $user = $request->user();
+        $token = $user->currentAccessToken();
+
+        // `statefulApi()` reaches this closure with a `TransientToken` for
+        // session-cookie requests; it has no `abilities` property, so the
+        // helper rebuilds the same set a freshly minted token would carry
+        // (the #1071 logout lesson).
+        $abilities = TokenAbilities::resolve($token, $user);
+
+        // Mask only the middle of the national code (first 3 + last 2 visible).
+        // `/api/user` keeps returning it raw — masking there would break the
+        // existing Flutter client (owner decision on #2137).
+        $nCode = (string) $user->n_code;
+        $maskedNCode = strlen($nCode) <= 5
+            ? str_repeat('*', strlen($nCode))
+            : substr($nCode, 0, 3).str_repeat('*', strlen($nCode) - 5).substr($nCode, -2);
+
+        return response()->json([
+            'id' => $user->id,
+            'name' => $user->name,
+            'n_code' => $maskedNCode,
+            'abilities' => $abilities,
+            'units' => $user->units()->get()->map(fn (Unit $unit) => [
+                'id' => $unit->id,
+                'name' => $unit->name,
+                'role' => $unit->pivot->getAttribute('role'),
+                // PDO/pgsql may hand back 't'/'f' strings, not booleans.
+                'is_primary' => filter_var($unit->pivot->getAttribute('is_primary'), FILTER_VALIDATE_BOOLEAN),
+            ])->values(),
+        ]);
+    })->name('api.me');
 
     // API logout — revoke ONLY the caller's current token (Issue #1071).
     //
@@ -102,7 +159,75 @@ Route::middleware(['auth:sanctum', 'throttle:api-user'])->group(function () {
         }
 
         return response()->noContent();
-    });
+    })->name('api.logout');
+
+    // API token refresh — rotate ONLY the caller's current token (Issue #2138).
+    //
+    // No ability, exactly like `/api/user` and `/api/logout` above: this is a
+    // self-scoped action, not a resource mutation. Rotation mints a NEW row
+    // and then deletes the old one in a single transaction — mint first so a
+    // mint failure never leaves the caller tokenless. In-place `expires_at`
+    // extension is not an option: the Sanctum guard ANDs `created_at +
+    // expiration`, so the old token dies at 24h regardless (see the corrected
+    // comment in `config/sanctum.php`).
+    //
+    // Refresh is allowed only in the final 60 minutes of the token's life, so
+    // a client has a bounded window to renew before its 401. Outside that
+    // window (too early) is 400; an expired or revoked token never reaches
+    // this closure because `auth:sanctum` rejects it with 401.
+    //
+    // Token count is unchanged: one mint + one delete. That keeps the live set
+    // within `SANCTUM_MAX_TOKENS_PER_USER` without re-running login's prune.
+    Route::post('/token/refresh', function (Request $request) {
+        $currentToken = $request->user()->currentAccessToken();
+
+        // `statefulApi()` sends a cookie-authenticated request through the
+        // Sanctum guard as a `TransientToken`, which has no row to rotate (and
+        // no `delete()` method). Reject it deliberately instead of 500-ing.
+        if (! $currentToken instanceof PersonalAccessToken) {
+            return response()->json(['message' => 'Token refresh requires a bearer token.'], 400);
+        }
+
+        $expiration = (int) config('sanctum.expiration');
+
+        // `SANCTUM_TOKEN_EXPIRATION=0` means tokens do not expire, so there is
+        // nothing to refresh and minting `now()->addMinutes(0)` would hand back
+        // a dead token.
+        if ($expiration <= 0) {
+            return response()->json(['message' => 'Token refresh is disabled because tokens do not expire.'], 400);
+        }
+
+        // The guard's hard cap is `created_at + expiration`; that is the
+        // token's real deadline, not the (metadata-only) `expires_at` column.
+        $currentExpiresAt = $currentToken->created_at->copy()->addMinutes($expiration);
+
+        if ($currentExpiresAt->greaterThan(now()->addHour())) {
+            return response()->json(['message' => 'Token can only be refreshed in the last 60 minutes of its life.'], 400);
+        }
+
+        $user = $request->user();
+
+        // Rebuild from the holder's CURRENT permissions (#1823), never copy the
+        // old row's abilities: a grant/revoke since mint must be reflected.
+        $abilities = $user->getApiTokenAbilities();
+        $newExpiresAt = now()->addMinutes($expiration);
+
+        $newToken = DB::transaction(function () use ($user, $abilities, $newExpiresAt, $currentToken) {
+            $newToken = $user->createToken('flutter-app', $abilities, $newExpiresAt);
+
+            // Only after the new row exists. A failed mint above rolls back and
+            // leaves the caller's current token intact.
+            $currentToken->delete();
+
+            return $newToken;
+        });
+
+        return response()->json([
+            'token' => $newToken->plainTextToken,
+            'expires_at' => $newExpiresAt->toIso8601ZuluString(),
+            'expires_in' => $expiration * 60,
+        ]);
+    })->name('api.token.refresh');
 
     // Unit API routes — ability:units:read (Issue #690)
     Route::middleware(['ability:units:read', 'role_or_permission:organization'])->group(function () {
@@ -188,6 +313,16 @@ Route::middleware(['auth:sanctum', 'throttle:api-user'])->group(function () {
             ->middleware('permission:create_ticket');
         Route::post('/tickets/{ticket}/complete', [TicketController::class, 'complete'])
             ->middleware('permission:manage_unit_tickets');
+        Route::post('/tickets/{ticket}/reject', [TicketController::class, 'reject'])
+            ->middleware('permission:manage_unit_tickets');
+        Route::post('/tickets/{ticket}/forward', [TicketController::class, 'forward'])
+            ->middleware('permission:manage_unit_tickets');
+        // #2140 — upload one attachment to an existing ticket. Creation-time
+        // files ride on POST /tickets under `create_ticket`; this repeatable
+        // path needs `manage_unit_tickets` + the caller's unit scope.
+        Route::post('/tickets/{ticket}/attachments', [TicketAttachmentController::class, 'store'])
+            ->middleware('permission:manage_unit_tickets')
+            ->name('api.tickets.attachments.store');
     });
 
     // Ticket Comments — reads: ability:tickets:read (Issue #690)

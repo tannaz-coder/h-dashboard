@@ -7,15 +7,18 @@ use App\Http\Requests\UnitScopedRequest;
 use App\Http\Resources\TicketDetailResource;
 use App\Http\Resources\TicketResource;
 use App\Jobs\SendNotificationJob;
+use App\Models\Attachment;
 use App\Models\Ticket;
 use App\Models\User;
 use App\Rules\TicketTargetUnit;
 use App\Services\ActivityLogService;
 use App\Services\TicketTransitionFailure;
 use App\Services\TicketTransitionService;
+use App\Support\ActorLabel;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 
@@ -71,9 +74,17 @@ class TicketController extends Controller
 
         $user = $request->user();
 
+        // #2144: actor relations go through ActorLabel so every row carries a
+        // flat display name and a soft-deleted account still resolves (with its
+        // real name + `is_active: false`). Both eager loads are column-bounded
+        // and stay a constant number of queries regardless of the row count.
         $query = Ticket::whereIn('unit_id', $request->accessibleIds())
             ->select(self::TICKET_LIST_COLUMNS)
-            ->with(['unit:id,name', 'user:id,n_code', 'assignee:id,n_code']);
+            ->with([
+                'unit:id,name',
+                'user' => fn ($q) => ActorLabel::eagerLoadActor($q),
+                'assignee' => fn ($q) => ActorLabel::eagerLoadActor($q),
+            ]);
 
         if ($request->filled('status')) {
             $query->where('status', $request->status);
@@ -92,6 +103,9 @@ class TicketController extends Controller
         return TicketResource::collection($tickets);
     }
 
+    /**
+     * @response array{data: TicketDetailResource}
+     */
     public function show(UnitScopedRequest $request, Ticket $ticket): JsonResponse
     {
         $result = $request->assertAccessibleUnit($ticket->unit_id);
@@ -102,14 +116,18 @@ class TicketController extends Controller
         return response()->json([
             'data' => new TicketDetailResource($ticket->load([
                 'unit:id,name',
-                'user:id,n_code',
-                'assignee:id,n_code',
-                'activities' => fn ($q) => $q->latest('id')->limit(self::ACTIVITY_HISTORY_LIMIT)->with('user:id,n_code'),
+                'user' => fn ($q) => ActorLabel::eagerLoadActor($q),
+                'assignee' => fn ($q) => ActorLabel::eagerLoadActor($q),
+                'activities' => fn ($q) => $q->latest('id')->limit(self::ACTIVITY_HISTORY_LIMIT),
+                'activities.user' => fn ($q) => ActorLabel::eagerLoadActor($q),
                 'attachments',
             ])),
         ]);
     }
 
+    /**
+     * @response array{success: true, data: TicketDetailResource}
+     */
     public function store(UnitScopedRequest $request): JsonResponse
     {
         $validated = $request->validate([
@@ -118,6 +136,11 @@ class TicketController extends Controller
             'priority' => ['required', Rule::in(Ticket::PRIORITIES)],
             'unit_id' => ['required', 'integer', new TicketTargetUnit],
             'deadline' => 'nullable|date',
+            // #2140: the reporter's only path to send a photo. Same allowlist
+            // and 5MB cap as the web create form; a new ticket has no existing
+            // attachments, so `max:5` on the array is also the per-ticket total.
+            'files' => 'nullable|array|max:'.Attachment::MAX_PER_TICKET,
+            'files.*' => 'file|mimes:jpg,jpeg,png,pdf,zip,rar|max:5120',
         ]);
 
         $result = $request->assertAccessibleUnit($validated['unit_id']);
@@ -125,19 +148,79 @@ class TicketController extends Controller
             return $result;
         }
 
-        $ticket = Ticket::create([
-            ...$validated,
-            'ticket_code' => 'T-'.strtoupper(Str::random(8)),
-            'user_id' => $request->user()->id,
-            'status' => 'created',
-        ]);
+        $files = $request->file('files') ?? [];
+        unset($validated['files']);
+
+        // #1303/#1615: files are written BEFORE the transaction (off the DB
+        // lock) and deleted on every failure path, so a rollback never leaves
+        // an orphan on the private disk.
+        $storedFiles = [];
+
+        try {
+            foreach ($files as $file) {
+                $storedFiles[] = [
+                    'path' => $file->store('attachments', 'local'),
+                    'file_name' => $file->getClientOriginalName(),
+                    'file_size' => $file->getSize(),
+                ];
+            }
+
+            $ticket = DB::transaction(function () use ($validated, $request, $storedFiles): Ticket {
+                $ticket = Ticket::create([
+                    ...$validated,
+                    'ticket_code' => 'T-'.strtoupper(Str::random(8)),
+                    'user_id' => $request->user()->id,
+                    'status' => 'created',
+                ]);
+
+                if ($storedFiles !== []) {
+                    // #2140: mirror the web create form — files sent WITH the
+                    // ticket belong to the `created` activity, never
+                    // `activity_id = null`.
+                    $activity = $ticket->activities()->create([
+                        'user_id' => $request->user()->id,
+                        'action' => 'created',
+                        'description' => 'تیکت ایجاد شد و به واحد '.$ticket->unit->name.' اختصاص یافت.',
+                        'to_unit_id' => $ticket->unit_id,
+                        'is_internal' => false,
+                    ]);
+
+                    foreach ($storedFiles as $stored) {
+                        $ticket->attachments()->create([
+                            'user_id' => $request->user()->id,
+                            'activity_id' => $activity->id,
+                            'file_path' => $stored['path'],
+                            'file_name' => $stored['file_name'],
+                            'file_size' => $stored['file_size'],
+                        ]);
+                    }
+                }
+
+                return $ticket;
+            });
+        } catch (\Throwable $e) {
+            Storage::disk('local')->delete(array_filter(array_column($storedFiles, 'path')));
+            throw $e;
+        }
+
+        $ticket->load(['unit:id,name']);
+
+        if ($storedFiles !== []) {
+            $ticket->load('attachments');
+        }
 
         return response()->json([
             'success' => true,
-            'data' => new TicketDetailResource($ticket->load(['unit:id,name'])),
+            'data' => new TicketDetailResource($ticket->load([
+                'user' => fn ($q) => ActorLabel::eagerLoadActor($q),
+                'assignee' => fn ($q) => ActorLabel::eagerLoadActor($q),
+            ])),
         ], 201);
     }
 
+    /**
+     * @response array{success: true, data: TicketDetailResource}
+     */
     public function update(UnitScopedRequest $request, Ticket $ticket): JsonResponse
     {
         $result = $request->assertAccessibleUnit($ticket->unit_id);
@@ -167,10 +250,17 @@ class TicketController extends Controller
 
         return response()->json([
             'success' => true,
-            'data' => new TicketDetailResource($ticket->fresh()->load(['unit:id,name'])),
+            'data' => new TicketDetailResource($ticket->fresh()->load([
+                'unit:id,name',
+                'user' => fn ($q) => ActorLabel::eagerLoadActor($q),
+                'assignee' => fn ($q) => ActorLabel::eagerLoadActor($q),
+            ])),
         ]);
     }
 
+    /**
+     * @response array{success: true}
+     */
     public function destroy(UnitScopedRequest $request, Ticket $ticket): JsonResponse
     {
         $result = $request->assertAccessibleUnit($ticket->unit_id);
@@ -196,6 +286,9 @@ class TicketController extends Controller
         return response()->json(['success' => true]);
     }
 
+    /**
+     * @response array{success: true, data: TicketDetailResource}
+     */
     public function assign(UnitScopedRequest $request, Ticket $ticket): JsonResponse
     {
         $result = $request->assertAccessibleUnit($ticket->unit_id);
@@ -261,10 +354,17 @@ class TicketController extends Controller
 
         return response()->json([
             'success' => true,
-            'data' => new TicketDetailResource($ticket->fresh()->load(['unit:id,name', 'assignee:id,n_code'])),
+            'data' => new TicketDetailResource($ticket->fresh()->load([
+                'unit:id,name',
+                'user' => fn ($q) => ActorLabel::eagerLoadActor($q),
+                'assignee' => fn ($q) => ActorLabel::eagerLoadActor($q),
+            ])),
         ]);
     }
 
+    /**
+     * @response array{success: true, data: TicketDetailResource}
+     */
     public function accept(UnitScopedRequest $request, Ticket $ticket): JsonResponse
     {
         $result = $request->assertAccessibleUnit($ticket->unit_id);
@@ -290,10 +390,17 @@ class TicketController extends Controller
 
         return response()->json([
             'success' => true,
-            'data' => new TicketDetailResource($ticket->fresh()->load(['unit:id,name', 'assignee:id,n_code'])),
+            'data' => new TicketDetailResource($ticket->fresh()->load([
+                'unit:id,name',
+                'user' => fn ($q) => ActorLabel::eagerLoadActor($q),
+                'assignee' => fn ($q) => ActorLabel::eagerLoadActor($q),
+            ])),
         ]);
     }
 
+    /**
+     * @response array{success: true, data: TicketDetailResource}
+     */
     public function complete(UnitScopedRequest $request, Ticket $ticket): JsonResponse
     {
         $result = $request->assertAccessibleUnit($ticket->unit_id);
@@ -310,6 +417,86 @@ class TicketController extends Controller
             }
 
             return response()->json(['message' => 'Ticket must be accepted before completing.'], 422);
+        }
+
+        return response()->json([
+            'success' => true,
+            'data' => new TicketDetailResource($ticket->fresh()->load([
+                'unit:id,name',
+                'user' => fn ($q) => ActorLabel::eagerLoadActor($q),
+                'assignee' => fn ($q) => ActorLabel::eagerLoadActor($q),
+            ])),
+        ]);
+    }
+
+    /**
+     * #2143: reject an open ticket. `reason` is API-only; the web path sends
+     * null. Failures keep the accept/complete 422 style: vanished row and
+     * closed/terminal status. The source unit's scope check is the 403.
+     */
+    public function reject(UnitScopedRequest $request, Ticket $ticket): JsonResponse
+    {
+        $result = $request->assertAccessibleUnit($ticket->unit_id);
+        if ($result !== true) {
+            return $result;
+        }
+
+        $validated = $request->validate([
+            'reason' => ['nullable', 'string', 'max:500'],
+        ]);
+
+        $transition = app(TicketTransitionService::class)->reject(
+            $ticket,
+            (int) $request->user()->id,
+            $validated['reason'] ?? null,
+        );
+
+        if (! $transition->ok) {
+            if ($transition->has(TicketTransitionFailure::Missing)) {
+                return response()->json(['message' => 'Ticket no longer exists.'], 422);
+            }
+
+            return response()->json(['message' => 'Only open tickets can be rejected.'], 422);
+        }
+
+        return response()->json([
+            'success' => true,
+            'data' => new TicketDetailResource($ticket->fresh()->load(['unit:id,name', 'assignee:id,n_code'])),
+        ]);
+    }
+
+    /**
+     * #2143: forward a ticket to another unit. `unit_id` uses the same
+     * `TicketTargetUnit` eligibility rule as the web inbox (its validation
+     * messages are Persian and land under `errors.unit_id`); `note` is
+     * optional. Failures are the 422 accept/complete style, and the source
+     * unit's scope check is the 403.
+     */
+    public function forward(UnitScopedRequest $request, Ticket $ticket): JsonResponse
+    {
+        $result = $request->assertAccessibleUnit($ticket->unit_id);
+        if ($result !== true) {
+            return $result;
+        }
+
+        $validated = $request->validate([
+            'unit_id' => ['required', new TicketTargetUnit],
+            'note' => ['nullable', 'string', 'max:500'],
+        ]);
+
+        $transition = app(TicketTransitionService::class)->forward(
+            $ticket,
+            (int) $request->user()->id,
+            (int) $validated['unit_id'],
+            $validated['note'] ?? null,
+        );
+
+        if (! $transition->ok) {
+            if ($transition->has(TicketTransitionFailure::Missing)) {
+                return response()->json(['message' => 'Ticket no longer exists.'], 422);
+            }
+
+            return response()->json(['message' => 'Closed tickets cannot be forwarded.'], 422);
         }
 
         return response()->json([
@@ -338,17 +525,15 @@ class TicketController extends Controller
     private function atomicTransition(Ticket $ticket, array $expected, array $attributes, bool $rejectClosed = false): string
     {
         return DB::transaction(function () use ($ticket, $expected, $attributes, $rejectClosed): string {
-            $locked = DB::select(
-                'SELECT id, status, current_assignee_id, archived_at FROM tickets WHERE id = ? FOR UPDATE',
-                [$ticket->id]
-            );
+            // #2140: the raw `SELECT ... FOR UPDATE` lives in one shared helper
+            // (TicketTransitionService::lockTicket) so the attachment upload
+            // path does not copy a third spelling of it.
+            $row = TicketTransitionService::lockTicket($ticket->id);
 
             // The row was DELETEd between route-model binding and the lock.
-            if ($locked === []) {
+            if ($row === null) {
                 return self::TRANSITION_MISSING;
             }
-
-            $row = $locked[0];
 
             if (array_key_exists('current_assignee_id', $expected)
                 && (int) $row->current_assignee_id !== (int) $expected['current_assignee_id']) {
@@ -385,16 +570,11 @@ class TicketController extends Controller
     private function atomicDelete(Ticket $ticket): string
     {
         return DB::transaction(function () use ($ticket): string {
-            $locked = DB::select(
-                'SELECT id, status, unit_id, archived_at FROM tickets WHERE id = ? FOR UPDATE',
-                [$ticket->id]
-            );
+            $row = TicketTransitionService::lockTicket($ticket->id);
 
-            if ($locked === []) {
+            if ($row === null) {
                 return self::TRANSITION_MISSING;
             }
-
-            $row = $locked[0];
 
             if ($this->isClosedRow($row)) {
                 return self::TRANSITION_CLOSED;
@@ -404,12 +584,13 @@ class TicketController extends Controller
 
             // activity_logs has no FK to subject_id, so this row outlives the
             // ticket and its cascaded comments/attachments/task_activities.
-            // Same order as DiseaseCaseService::delete().
+            // Same order as DiseaseCaseService::delete(). The unit comes from
+            // the bound model: the shared lock deliberately does not select it.
             ActivityLogService::log(
                 'deleted',
                 $ticket,
                 "حذف تیکت {$ticket->ticket_code}",
-                ['status' => $row->status, 'unit_id' => $row->unit_id],
+                ['status' => $row->status, 'unit_id' => $ticket->unit_id],
                 null,
             );
 

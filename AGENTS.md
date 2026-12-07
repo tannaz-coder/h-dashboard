@@ -51,7 +51,7 @@ Each line is the whole rule; the link holds the detail and the evidence.
 - **Spatie `canAny()` returns `false` for an unknown permission name** — a gate on a permission missing from a deployment's DB silently 403s every non-admin. Before adding a *new* permission to a gate, seed it everywhere or reuse an existing one. → [access-control](docs/agents/access-control.md)
 - **A page on a read-union gate that also writes must authorize inside the component** (`$this->authorize('…')`), not only at the route — and must re-validate the *submitted* unit id, not just the stored one. → [access-control](docs/agents/access-control.md)
 - **A delegated role/user manager can never hand out a privilege it lacks** — and the `admin` role is admin-only (it carries `role:admin` routes, not a permission). → [access-control](docs/agents/access-control.md)
-- **`/api/*` needs `auth:sanctum` *and* a token ability** (`ability:a,b` = ANY, `abilities:a,b` = ALL); reads and writes are independent groups (#895); tokens are scoped and revoked on password change and when a role/permission edit changes the holder's ability set (#1823). Three intentional exemptions: `POST /login` (public — it mints the token), plus the self-scoped `GET /user` and `POST /logout` that act on the caller, not a resource — logout by #1071, following the pre-existing `/user` precedent. → [api-auth](docs/agents/api-auth.md)
+- **`/api/*` needs `auth:sanctum` *and* a token ability** (`ability:a,b` = ANY, `abilities:a,b` = ALL); reads and writes are independent groups (#895); tokens are scoped and revoked on password change and when a role/permission edit changes the holder's ability set (#1823). Five intentional exemptions: `POST /login` (public — it mints the token), plus the self-scoped `GET /user`, `GET /me`, `POST /logout` and `POST /token/refresh` that act on the caller, not a resource — `/me` by #2137 (token abilities + masked `n_code` + units, no raw roles/permissions), logout by #1071, refresh by #2138, following the pre-existing `/user` precedent. → [api-auth](docs/agents/api-auth.md)
 - **Disease map aggregates are PII-free by construction** — the three `GET /api/gis/disease*` endpoints ride the `gis` gate (`gis:read` + `map|bw`) and return counts/rates only, never patient identifiers, names or dynamic field values; no `manage_diseases` requirement. → [api-auth](docs/agents/api-auth.md)
 - **Controllers, queued jobs and console commands depend on `ZabbixClient`, never `ZabbixService`.** Controllers map a failed `ZabbixResult` to **503**; `SyncZabbixJob` records a failure row; `zabbix:sync` exits 1. → [zabbix](docs/agents/zabbix.md)
 - **The Leaflet instance is owned by `Alpine.store('map')`** — never `window.map`, never a "wait until a map exists" loop, never a Leaflet instance in Alpine reactive state. `maps/map.blade.php` is the only place allowed to call `L.map()`. → [maps](docs/agents/maps.md)
@@ -74,6 +74,7 @@ Each line is the whole rule; the link holds the detail and the evidence.
 - **A tracked env file carries no real `APP_KEY` (#953)** and the gitignored working `.env` **must** have one. `composer verify` fails fast if `.env` is missing — deliberate, not a bug. → [testing](docs/agents/testing.md)
 - **E2E only via `scripts/e2e-test.sh`** (swaps `.env`, fresh DB, `:8001`) and `.env.e2e` **must** set `APP_LOCALE=fa` — without it 11 Persian-text specs fail. Never point e2e at `h_dashboard`; the e2e DB is wiped every run. → [e2e](docs/agents/e2e.md)
 - **No external runtime load (script/style/font/tile/iframe/fetch) without a row in `docs/agents/offline.md`; local by default.** → [offline](docs/agents/offline.md)
+- **`docs/api/openapi.json` is the committed machine-readable API contract** — regenerate it with `composer openapi` in the same PR as any route/response change (CI fails otherwise); the docs UI stays disabled because its default assets come from unpkg. → [api-contract](docs/agents/api-contract.md)
 - **Every `Blade::component()` alias to `App\View\Components` and every render heredoc needs a `MaryUiMirrorTest` contract, or the suite fails** — `NON_MIRRORS` declares the app-owned exceptions. → [features](docs/agents/features.md)
 
 ---
@@ -153,6 +154,7 @@ When code fails or tests break, follow this order:
 |---|---|
 | Access control, scope semantics, sidebar ↔ route contract, hardware-audit scoping | `docs/agents/access-control.md` |
 | API endpoints & token abilities, security headers, CSP reporting, notification API, CORS | `docs/agents/api-auth.md` |
+| OpenAPI contract (`docs/api/openapi.json`, Scramble, error envelope, drift check) | `docs/agents/api-contract.md` |
 | Zabbix integration (`ZabbixClient`/`ZabbixResult`, sync logs, connection test, polling) | `docs/agents/zabbix.md` |
 | Leaflet maps & GIS (map-store lifecycle, boundaries, draw toolbar) | `docs/agents/maps.md` |
 | Feature contracts (exports, queued jobs, scheduler, unit tree, daily windows, settings) | `docs/agents/features.md` |
