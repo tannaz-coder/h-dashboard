@@ -23,6 +23,7 @@ use App\Support\TokenAbilities;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Str;
 use Laravel\Sanctum\PersonalAccessToken;
@@ -176,8 +177,12 @@ Route::middleware(['auth:sanctum', 'throttle:api-user'])->group(function () {
     // window (too early) is 400; an expired or revoked token never reaches
     // this closure because `auth:sanctum` rejects it with 401.
     //
-    // Token count is unchanged: one mint + one delete. That keeps the live set
-    // within `SANCTUM_MAX_TOKENS_PER_USER` without re-running login's prune.
+    // Token count is unchanged: one mint + one delete. Rotation takes a
+    // `SELECT … FOR UPDATE` on the caller's row and re-checks it before
+    // minting, so two concurrent refreshes of the same token cannot both
+    // succeed: the loser waits for the winner's commit, finds the row gone,
+    // and gets a 401. The live set therefore stays within
+    // `SANCTUM_MAX_TOKENS_PER_USER` without re-running login's prune (#2168).
     Route::post('/token/refresh', function (Request $request) {
         $currentToken = $request->user()->currentAccessToken();
 
@@ -211,22 +216,64 @@ Route::middleware(['auth:sanctum', 'throttle:api-user'])->group(function () {
         // old row's abilities: a grant/revoke since mint must be reflected.
         $abilities = $user->getApiTokenAbilities();
         $newExpiresAt = now()->addMinutes($expiration);
+        $tokenId = (int) $currentToken->getKey();
+        $userId = (int) $user->getKey();
 
-        $newToken = DB::transaction(function () use ($user, $abilities, $newExpiresAt, $currentToken) {
+        // Serialise rotation on exactly the caller's row. `auth:sanctum` read
+        // the token before this closure ran, but that read takes no lock: a
+        // concurrent refresh can mint and delete the same row before this one
+        // gets here. Lock + re-check is what turns that loser into a clean 401
+        // instead of a second live token (#2168).
+        DB::beginTransaction();
+
+        try {
+            $locked = DB::table('personal_access_tokens')
+                ->where('id', $tokenId)
+                ->lockForUpdate()
+                ->first();
+
+            if ($locked === null) {
+                // Another refresh already rotated this token. Nothing has been
+                // written in this transaction yet, so a plain rollback is safe.
+                DB::rollBack();
+
+                return response()->json(['message' => 'Token has already been refreshed.'], 401);
+            }
+
+            // Audit before the delete: the old row's id and owner are the only
+            // trace left once rotation removes it. Full lineage/family reuse
+            // detection is follow-up #2176, not this route.
+            Log::info('api.token.rotated', [
+                'token_id' => $tokenId,
+                'user_id' => $userId,
+            ]);
+
             $newToken = $user->createToken('flutter-app', $abilities, $newExpiresAt);
 
-            // Only after the new row exists. A failed mint above rolls back and
-            // leaves the caller's current token intact.
-            $currentToken->delete();
+            // Conditional delete on the locked row. `Model::delete()` reports
+            // success even when zero rows match, so use the query builder and
+            // require exactly one. Zero here means the row vanished despite the
+            // lock; roll the fresh mint back rather than leave two live tokens.
+            $deleted = DB::table('personal_access_tokens')->where('id', $tokenId)->delete();
 
-            return $newToken;
-        });
+            if ($deleted !== 1) {
+                DB::rollBack();
 
-        return response()->json([
-            'token' => $newToken->plainTextToken,
-            'expires_at' => $newExpiresAt->toIso8601ZuluString(),
-            'expires_in' => $expiration * 60,
-        ]);
+                return response()->json(['message' => 'Token has already been refreshed.'], 401);
+            }
+
+            DB::commit();
+
+            return response()->json([
+                'token' => $newToken->plainTextToken,
+                'expires_at' => $newExpiresAt->toIso8601ZuluString(),
+                'expires_in' => $expiration * 60,
+            ]);
+        } catch (Throwable $exception) {
+            DB::rollBack();
+
+            throw $exception;
+        }
     })->name('api.token.refresh');
 
     // Unit API routes — ability:units:read (Issue #690)
@@ -247,27 +294,39 @@ Route::middleware(['auth:sanctum', 'throttle:api-user'])->group(function () {
     });
 
     // Hardware API routes — ability:hardware:read (Issue #690)
+    //
+    // #2174: every `{hardware}`/`{audit}` segment is constrained to at most 18
+    // digits. Without it, a non-numeric path segment (e.g. `GET /api/hardware/export`)
+    // reaches implicit binding, PostgreSQL rejects the bigint comparison with
+    // SQLSTATE 22P02, and the response is a 500 instead of a clean 404. `{1,18}`
+    // (not `whereNumber`) also rejects 19+ digit ids, which would otherwise
+    // overflow bigint (22003) and still 500.
     Route::prefix('hardware')->middleware(['ability:hardware:read', 'role_or_permission:manage_hardware'])->group(function () {
         Route::get('/', [HardwareController::class, 'index']);
         Route::get('/stats', [HardwareController::class, 'stats']);
-        Route::get('/{hardware}', [HardwareController::class, 'show']);
+        Route::get('/{hardware}', [HardwareController::class, 'show'])->where('hardware', '[0-9]{1,18}');
 
         Route::middleware(['abilities:hardware:write', 'role_or_permission:manage_hardware'])->group(function () {
             Route::post('/', [HardwareController::class, 'store']);
-            Route::match(['put', 'patch'], '/{hardware}', [HardwareController::class, 'update']);
-            Route::delete('/{hardware}', [HardwareController::class, 'destroy']);
+            Route::match(['put', 'patch'], '/{hardware}', [HardwareController::class, 'update'])->where('hardware', '[0-9]{1,18}');
+            Route::delete('/{hardware}', [HardwareController::class, 'destroy'])->where('hardware', '[0-9]{1,18}');
             Route::post('/bulk-mark', [HardwareController::class, 'bulkMark']);
             Route::post('/bulk-delete', [HardwareController::class, 'bulkDelete']);
         });
 
         // Hardware Audit Trail
-        Route::get('/{hardware}/audits', [HardwareAuditController::class, 'index']);
-        Route::get('/{hardware}/audits/export', [HardwareAuditController::class, 'export']);
-        Route::get('/{hardware}/audits/{audit}', [HardwareAuditController::class, 'show']);
+        Route::get('/{hardware}/audits', [HardwareAuditController::class, 'index'])->where('hardware', '[0-9]{1,18}');
+        Route::get('/{hardware}/audits/export', [HardwareAuditController::class, 'export'])->where('hardware', '[0-9]{1,18}');
+        Route::get('/{hardware}/audits/{audit}', [HardwareAuditController::class, 'show'])
+            ->where('hardware', '[0-9]{1,18}')
+            ->where('audit', '[0-9]{1,18}');
 
         Route::middleware(['abilities:hardware:write', 'role_or_permission:manage_hardware'])->group(function () {
-            Route::post('/{hardware}/audits/{audit}/rollback', [HardwareAuditController::class, 'rollback']);
-            Route::post('/audits/{audit}/restore-record', [HardwareAuditController::class, 'restoreRecord']);
+            Route::post('/{hardware}/audits/{audit}/rollback', [HardwareAuditController::class, 'rollback'])
+                ->where('hardware', '[0-9]{1,18}')
+                ->where('audit', '[0-9]{1,18}');
+            Route::post('/audits/{audit}/restore-record', [HardwareAuditController::class, 'restoreRecord'])
+                ->where('audit', '[0-9]{1,18}');
         });
     });
 
